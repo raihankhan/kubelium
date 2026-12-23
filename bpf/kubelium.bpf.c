@@ -59,9 +59,16 @@ struct kubelium_map_agent_config agent_config SEC(".maps");
  * its own SEC() program entries. They are textually included so that the single
  * resulting object contains every program and every map exactly once.
  *
- * NOTE: both files define a static __always_inline counter_inc(). That is fine
- * because both are static and therefore have internal linkage; the compiler
- * keeps them distinct.
+ * Shared helpers (counter_inc) live in helpers.h: a static function defined in
+ * two included files is a redefinition error within one translation unit, even
+ * with internal linkage.
+ *
+ * accept.h provides TWO accept programs (fexit and kretprobe). Only one is
+ * loaded, selected by a BTF probe in userspace: loading a program whose
+ * argument list does not match the running kernel fails the ENTIRE object load,
+ * so nothing would attach. See internal/bpf/loader.go.
  */
 #include "connect.h"
 #include "process.h"
+#include "accept.h"
+#include "state.h"

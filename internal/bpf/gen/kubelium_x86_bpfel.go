@@ -75,11 +75,13 @@ const (
 	kubeliumMapAgentCounters           = "agent_counters"
 	kubeliumMapEvents                  = "events"
 	kubeliumMapProcessState            = "process_state"
+	kubeliumProgKubeliumFlwAccept      = "kubelium_flw_accept"
 	kubeliumProgKubeliumFlwConnectV4   = "kubelium_flw_connect_v4"
 	kubeliumProgKubeliumFlwConnectV6   = "kubelium_flw_connect_v6"
 	kubeliumProgKubeliumFlwProcessExec = "kubelium_flw_process_exec"
 	kubeliumProgKubeliumFlwProcessExit = "kubelium_flw_process_exit"
 	kubeliumProgKubeliumFlwProcessFork = "kubelium_flw_process_fork"
+	kubeliumProgKubeliumFlwState       = "kubelium_flw_state"
 )
 
 // loadKubelium returns the embedded CollectionSpec for kubelium.
@@ -124,11 +126,13 @@ type kubeliumSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kubeliumProgramSpecs struct {
+	KubeliumFlwAccept      *ebpf.ProgramSpec `ebpf:"kubelium_flw_accept"`
 	KubeliumFlwConnectV4   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v4"`
 	KubeliumFlwConnectV6   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v6"`
 	KubeliumFlwProcessExec *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exec"`
 	KubeliumFlwProcessExit *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exit"`
 	KubeliumFlwProcessFork *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_fork"`
+	KubeliumFlwState       *ebpf.ProgramSpec `ebpf:"kubelium_flw_state"`
 }
 
 // kubeliumMapSpecs contains maps before they are loaded into the kernel.
@@ -195,20 +199,24 @@ type kubeliumVariables struct {
 //
 // It can be passed to loadKubeliumObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kubeliumPrograms struct {
+	KubeliumFlwAccept      *ebpf.Program `ebpf:"kubelium_flw_accept"`
 	KubeliumFlwConnectV4   *ebpf.Program `ebpf:"kubelium_flw_connect_v4"`
 	KubeliumFlwConnectV6   *ebpf.Program `ebpf:"kubelium_flw_connect_v6"`
 	KubeliumFlwProcessExec *ebpf.Program `ebpf:"kubelium_flw_process_exec"`
 	KubeliumFlwProcessExit *ebpf.Program `ebpf:"kubelium_flw_process_exit"`
 	KubeliumFlwProcessFork *ebpf.Program `ebpf:"kubelium_flw_process_fork"`
+	KubeliumFlwState       *ebpf.Program `ebpf:"kubelium_flw_state"`
 }
 
 func (p *kubeliumPrograms) Close() error {
 	return _KubeliumClose(
+		p.KubeliumFlwAccept,
 		p.KubeliumFlwConnectV4,
 		p.KubeliumFlwConnectV6,
 		p.KubeliumFlwProcessExec,
 		p.KubeliumFlwProcessExit,
 		p.KubeliumFlwProcessFork,
+		p.KubeliumFlwState,
 	)
 }
 

@@ -37,7 +37,11 @@ BPF_DIR := bpf
 GEN_DIR := internal/bpf/gen
 # NOTE: the generated .go files under $(GEN_DIR) ARE committed, because they
 # embed the compiled CO-RE objects. Only the intermediate .o files are ignored.
-BPF_CFLAGS := -O2 -g -I$(BPF_DIR) -I$(BPF_DIR)/headers
+#
+# bpf2go runs with its working directory set to $(GEN_DIR), so include paths
+# MUST be absolute inside the container. A relative -I would resolve against the
+# gen directory and fail with "vmlinux.h file not found".
+BPF_CFLAGS := -O2 -g -I/repo/$(BPF_DIR) -I/repo/$(BPF_DIR)/headers
 
 .PHONY: help
 help: ## Show this help

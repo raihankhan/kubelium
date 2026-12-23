@@ -17,15 +17,26 @@ import (
 
 // Program names as they appear in the compiled object.
 //
-// These are the kernel-side program names from bpf/connect.h and bpf/process.h.
-// They are also what an operator sees in `bpftool prog show`, so they are kept
-// stable and prefixed.
+// These are the kernel-side program names from bpf/*.h. They are also what an
+// operator sees in `bpftool prog show`, so they are kept stable and prefixed.
 const (
 	ProgConnectV4 = "kubelium_flw_connect_v4"
 	ProgConnectV6 = "kubelium_flw_connect_v6"
 	ProgProcExec  = "kubelium_flw_process_exec"
 	ProgProcExit  = "kubelium_flw_process_exit"
 	ProgProcFork  = "kubelium_flw_process_fork"
+	ProgState     = "kubelium_flw_state"
+
+	// ProgAccept is the fexit program, valid only on kernels where
+	// inet_csk_accept takes struct proto_accept_arg (6.12+).
+	//
+	// No fallback variant is shipped. A pre-6.12 fexit program would need an
+	// argument list that could not be verified here, and a wrong signature fails
+	// the ENTIRE object load rather than degrading. kretprobe needs an
+	// architecture-specific pt_regs field, which a single vmlinux.h cannot
+	// satisfy. security_socket_accept was tested and rejected because
+	// newsock->sk is NULL at that point. See bpf/accept.h.
+	ProgAccept = "kubelium_flw_accept"
 )
 
 // Map names as they appear in the compiled object.
@@ -133,7 +144,29 @@ func Load(opts LoadOptions) (*Loader, error) {
 		return nil, fmt.Errorf("load BPF spec: %w", err)
 	}
 
-	coll, err := ebpf.NewCollection(spec)
+	// SELECTIVE PROGRAM LOADING.
+	//
+	// The accept program is only valid where inet_csk_accept takes
+	// struct proto_accept_arg. On an older kernel its argument list does not
+	// match, and loading it fails the ENTIRE object: libbpf aborts with
+	// "func 'inet_csk_accept' doesn't have 4-th argument" and NOTHING attaches,
+	// including the programs that were perfectly fine.
+	//
+	// So the program is excluded from the spec before NewCollection whenever the
+	// BTF probe says the signature does not match. Excluding it degrades one
+	// feature; including it would disable the whole sensor.
+	filtered := &ebpf.CollectionSpec{
+		Maps:     spec.Maps,
+		Programs: make(map[string]*ebpf.ProgramSpec, len(spec.Programs)),
+	}
+	for name, p := range spec.Programs {
+		if name == ProgAccept && !caps.AcceptProtoArg {
+			continue
+		}
+		filtered.Programs[name] = p
+	}
+
+	coll, err := ebpf.NewCollection(filtered)
 	if err != nil {
 		return nil, fmt.Errorf("load BPF collection: %w", err)
 	}
@@ -228,6 +261,19 @@ func (l *Loader) attachAll() {
 			name: ProgConnectV6, target: "tcp_v6_connect", mode: AttachFEntry,
 			enabled: l.cfg.TCP.Connect,
 			needed:  func(c Capabilities) bool { return c.TCPConnect },
+		},
+		{
+			name: ProgAccept, target: "inet_csk_accept", mode: AttachFExit,
+			enabled: l.cfg.TCP.Accept,
+			// Requires the 6.12+ signature. On an older kernel the program was
+			// excluded from the collection, so attaching it must not be
+			// attempted; the capability gate prevents that.
+			needed: func(c Capabilities) bool { return c.TCPAccept && c.AcceptProtoArg },
+		},
+		{
+			name: ProgState, target: "inet_sock_set_state", mode: AttachTPBTF,
+			enabled: l.cfg.TCP.Lifecycle,
+			needed:  func(c Capabilities) bool { return c.TCPState },
 		},
 		{
 			name: ProgProcExec, target: "sched_process_exec", mode: AttachTPBTF,
