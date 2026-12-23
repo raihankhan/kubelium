@@ -76,12 +76,12 @@ func TestParseCgroupPathRealLayouts(t *testing.T) {
 			wantIsCtr:   true,
 		},
 		{
-			name: "cgroupfs driver bare container ID",
-			path: "0::/kubepods/burstable/pod95eb725a-9455-4ee3-9326-79db271e8412/" + cid,
-			wantID:      cid,
-			wantPodUID:  podUID,
-			wantQoS:     "burstable",
-			wantIsCtr:   true,
+			name:       "cgroupfs driver bare container ID",
+			path:       "0::/kubepods/burstable/pod95eb725a-9455-4ee3-9326-79db271e8412/" + cid,
+			wantID:     cid,
+			wantPodUID: podUID,
+			wantQoS:    "burstable",
+			wantIsCtr:  true,
 		},
 		{
 			name: "cgroupfs driver with cri-containerd prefix",
@@ -219,4 +219,49 @@ func TestIdentityString(t *testing.T) {
 
 	bare := Identity{}
 	assert.Equal(t, "host", bare.String())
+}
+
+// TestContainerIDPrefersRuntimePrefixedMatch is the regression guard for a bug
+// that silently lost attribution.
+//
+// A host-procfs mount can prepend a containerd namespace directory that also
+// looks like a 64-hex ID. Taking the FIRST bare match returned that namespace
+// ID, which then failed to join against the Pod's containerStatuses.
+//
+// The real path observed in production:
+//
+//	0::/../0b576cf8.../kubelet.slice/.../cri-containerd-082e589a....scope
+//	     ^^^^ namespace dir (WRONG)      ^^^^ the real container ID
+func TestContainerIDPrefersRuntimePrefixedMatch(t *testing.T) {
+	const (
+		namespaceID = "0b576cf89f4400db7962019b93be2bd5f2aad55a3b2f513339d1be22ca6a0ee8"
+		realID      = "082e589a61e69a35fb3aff4f606b43bf6bf6cb22246b1d4500a5b0fbfd420bc5"
+	)
+
+	path := "0::/../" + namespaceID +
+		"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/" +
+		"kubelet-kubepods-burstable-pod95eb725a_9455_4ee3_9326_79db271e8412.slice/" +
+		"cri-containerd-" + realID + ".scope"
+
+	got := ParseCgroupPath(path)
+
+	require.True(t, got.IsContainer)
+	assert.Equal(t, realID, got.ContainerID,
+		"the runtime-prefixed ID must win over an earlier bare 64-hex component")
+	assert.NotEqual(t, namespaceID, got.ContainerID,
+		"the containerd namespace directory must never be taken as a container ID")
+	assert.Equal(t, "containerd", got.Runtime)
+	assert.Equal(t, "95eb725a-9455-4ee3-9326-79db271e8412", got.PodUID)
+}
+
+// TestBareContainerIDStillWorks ensures the cgroupfs layout, which has no
+// runtime prefix, is still recognised.
+func TestBareContainerIDStillWorks(t *testing.T) {
+	const cid = "ffaa0f5c2012ae440a21ea0fd68c5f7523e4e2a3f21e80745ef38810ee4518c3"
+
+	got := ParseCgroupPath("0::/kubepods/burstable/pod95eb725a-9455-4ee3-9326-79db271e8412/" + cid)
+
+	assert.True(t, got.IsContainer)
+	assert.Equal(t, cid, got.ContainerID,
+		"a bare 64-hex component must still be recognised when no prefix exists")
 }

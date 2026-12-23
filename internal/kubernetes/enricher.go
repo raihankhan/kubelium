@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package kubernetes
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/raihankhan/kubelium/internal/container"
+	"github.com/raihankhan/kubelium/internal/events"
+)
+
+// Enricher bridges the Kubernetes cache to the container resolver and to the
+// event identity model.
+//
+// It implements container.MetadataSource, so the container package can resolve
+// container name/image without importing this package.
+type Enricher struct {
+	cache  *Cache
+	client Client
+	log    zerolog.Logger
+
+	nodeName string
+
+	mu      sync.Mutex
+	started bool
+	stopped []chan struct{}
+
+	// Counters.
+	updates    uint64
+	watchErrs  uint64
+	resyncOK   bool
+	lastSynced time.Time
+}
+
+// NewEnricher returns an Enricher over a cache and client.
+func NewEnricher(cache *Cache, client Client, nodeName string, log zerolog.Logger) *Enricher {
+	return &Enricher{
+		cache:    cache,
+		client:   client,
+		nodeName: nodeName,
+		log:      log,
+	}
+}
+
+// Start begins the node-scoped watches.
+//
+// A watch failure is logged and retried, never fatal: collection must continue
+// from the kernel and from cache during an API server outage (PLAN.md §23).
+func (e *Enricher) Start(ctx context.Context) error {
+	if e.client == nil {
+		e.log.Info().Msg("kubernetes client not configured; kubernetes attribution disabled")
+		return nil
+	}
+
+	pods, err := e.client.Pods(ctx, e.nodeName)
+	if err != nil {
+		return fmt.Errorf("start node-scoped pod watch: %w", err)
+	}
+
+	stop := make(chan struct{})
+	e.trackStop(stop)
+
+	go e.consumePods(ctx, pods, stop)
+
+	e.mu.Lock()
+	e.started = true
+	e.mu.Unlock()
+
+	return nil
+}
+
+func (e *Enricher) trackStop(stop chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopped = append(e.stopped, stop)
+}
+
+// consumePods folds Pod updates into the cache.
+func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+
+		case upd, ok := <-w.Updates():
+			if !ok {
+				// The watch channel closed. Collection continues from cache.
+				e.log.Warn().Msg("pod watch closed; continuing from cache")
+				return
+			}
+
+			e.mu.Lock()
+			e.updates++
+			e.mu.Unlock()
+
+			if upd.Delete {
+				e.cache.DeletePod(upd.Pod.UID)
+			} else {
+				e.cache.UpsertPod(upd.Pod)
+			}
+
+			if w.HasSynced() {
+				e.mu.Lock()
+				e.resyncOK = true
+				e.lastSynced = time.Now()
+				e.mu.Unlock()
+			}
+
+		default:
+			// Non-blocking drain with a short pause so a quiet cluster does not
+			// spin a CPU.
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// ContainerMetadata implements container.MetadataSource.
+func (e *Enricher) ContainerMetadata(_ context.Context, containerID string) (container.ContainerMetadata, error) {
+	pod, err := e.cache.ResolveByContainerID(containerID)
+	if err != nil {
+		// Propagate ErrNotFound unchanged: the resolver treats a miss as an
+		// expected outcome for a pod sandbox.
+		return container.ContainerMetadata{}, mapErr(err)
+	}
+
+	// Find the specific container so the name and image belong to THIS
+	// container, not just any container in the Pod.
+	for _, cs := range pod.Containers {
+		if normalizeContainerID(cs.ID) == normalizeContainerID(containerID) {
+			return container.ContainerMetadata{
+				Name:        cs.Name,
+				Image:       cs.Image,
+				ImageDigest: cs.ImageID,
+				PodUID:      pod.UID,
+				PodName:     pod.Name,
+				Namespace:   pod.Namespace,
+			}, nil
+		}
+	}
+
+	return container.ContainerMetadata{}, container.ErrNotFound
+}
+
+// PodMetadata implements container.MetadataSource for the sandbox fallback.
+func (e *Enricher) PodMetadata(_ context.Context, podUID string) (container.PodMetadata, error) {
+	pod, err := e.cache.ResolveByPodUID(podUID)
+	if err != nil {
+		return container.PodMetadata{}, mapErr(err)
+	}
+
+	return container.PodMetadata{
+		PodUID:    pod.UID,
+		PodName:   pod.Name,
+		Namespace: pod.Namespace,
+	}, nil
+}
+
+// mapErr translates cache errors into the container package's vocabulary.
+func mapErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case err == ErrNotFound:
+		return container.ErrNotFound
+	default:
+		return err
+	}
+}
+
+// Identity returns the Kubernetes identity for a container ID, falling back to
+// the Pod UID for a sandbox.
+func (e *Enricher) Identity(containerID, podUID string) events.KubernetesIdentity {
+	pod, err := e.cache.ResolveByContainerID(containerID)
+	if err != nil && podUID != "" {
+		pod, err = e.cache.ResolveByPodUID(podUID)
+	}
+	if err != nil || pod == nil {
+		return events.KubernetesIdentity{}
+	}
+
+	return e.cache.ToKubernetesIdentity(pod)
+}
+
+// IdentityByIP resolves an IP to a Pod identity, time-aware.
+func (e *Enricher) IdentityByIP(ip string, at time.Time) (events.KubernetesIdentity, error) {
+	pod, err := e.cache.ResolveByIP(ip, at)
+	if err != nil {
+		return events.KubernetesIdentity{}, err
+	}
+
+	return e.cache.ToKubernetesIdentity(pod), nil
+}
+
+// ServiceForIP returns the Service backing an IP, if any.
+func (e *Enricher) ServiceForIP(ip string) (*ServiceInfo, error) {
+	return e.cache.ResolveServiceByIP(ip)
+}
+
+// Stats is a snapshot of enricher state.
+type Stats struct {
+	Cache       CacheStats `json:"cache"`
+	Updates     uint64     `json:"updates"`
+	WatchErrors uint64     `json:"watchErrors"`
+	Synced      bool       `json:"synced"`
+	LastSynced  time.Time  `json:"lastSynced"`
+	NodeScoped  bool       `json:"nodeScoped"`
+}
+
+// Stats returns a snapshot of enricher state.
+func (e *Enricher) Stats() Stats {
+	e.mu.Lock()
+	updates := e.updates
+	watchErrs := e.watchErrs
+	synced := e.resyncOK
+	lastSynced := e.lastSynced
+	e.mu.Unlock()
+
+	return Stats{
+		Cache:       e.cache.Stats(),
+		Updates:     updates,
+		WatchErrors: watchErrs,
+		Synced:      synced,
+		LastSynced:  lastSynced,
+		NodeScoped:  e.nodeName != "",
+	}
+}
+
+// Close stops the watches.
+func (e *Enricher) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for _, stop := range e.stopped {
+		close(stop)
+	}
+	e.stopped = nil
+
+	if e.client != nil {
+		return e.client.Close()
+	}
+
+	return nil
+}

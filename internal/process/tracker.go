@@ -157,6 +157,16 @@ func (t *Tracker) Observe(e *events.KernelEvent) {
 		entry.Identity.ExePath = e.Filename
 	}
 
+	// The kernel event carries a cgroup ID, not a cgroup PATH, and container
+	// resolution needs the path (the container ID and Pod UID are encoded in
+	// it). Reading procfs on every exec would be wasteful, so the path is
+	// resolved lazily on lookup and cached here.
+	if entry.Identity.CgroupPath == "" && e.PID != 0 {
+		if cg, err := t.fs.ReadCgroup(e.PID); err == nil {
+			entry.Identity.CgroupPath = cg
+		}
+	}
+
 	switch e.Type {
 	case events.EventProcExec:
 		// Exec is an identity refresh: a new executable replaced the old one.

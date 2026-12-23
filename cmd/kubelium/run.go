@@ -14,6 +14,7 @@ import (
 
 	"github.com/raihankhan/kubelium/internal/agent"
 	"github.com/raihankhan/kubelium/internal/bpf"
+	"github.com/raihankhan/kubelium/internal/kubernetes"
 )
 
 // runCmd starts the sensor.
@@ -46,10 +47,49 @@ traffic, or enforces policy.`,
 			return fmt.Errorf("cannot start: BTF unavailable (%s)", caps.BTFReason)
 		}
 
+		// The Kubernetes client is built here, not inside the agent, so an API
+		// configuration failure degrades attribution instead of preventing the
+		// sensor from collecting from the kernel (PLAN.md §23).
+		var k8sClient kubernetes.Client
+		if cfg.Kubernetes.Enabled {
+			nodeName := cfg.Agent.NodeName
+			if nodeName == "" {
+				nodeName = os.Getenv("NODE_NAME")
+			}
+			if nodeName == "" {
+				log.Warn().Msg("no node name configured; kubernetes attribution disabled")
+			} else {
+				client, cerr := kubernetes.NewClient(kubernetes.ClientOptions{
+					Kubeconfig: cfg.Kubernetes.Kubeconfig,
+					NodeName:   nodeName,
+				})
+				if cerr != nil {
+					log.Warn().Err(cerr).Msg("kubernetes client unavailable; attribution degraded")
+				} else {
+					k8sClient = client
+
+					// The server version is reported, never used as a gate: an
+					// out-of-range version is a warning, and collection continues.
+					vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
+					if v, verr := client.ServerVersion(vctx); verr == nil {
+						if kubernetes.VersionInRange(v) {
+							log.Info().Str("serverVersion", v).Msg("kubernetes api detected")
+						} else {
+							log.Warn().Str("serverVersion", v).
+								Str("supported", kubernetes.SupportedVersionRange).
+								Msg("kubernetes version outside tested range; continuing")
+						}
+					}
+					vcancel()
+				}
+			}
+		}
+
 		a, err := agent.New(agent.Options{
 			Config:       cfg,
 			Logger:       log,
 			Capabilities: caps,
+			Kubernetes:   k8sClient,
 			// Records go to stdout; logs go to stderr.
 			Out: os.Stdout,
 		})

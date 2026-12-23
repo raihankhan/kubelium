@@ -247,6 +247,9 @@ type ContainerIdentity struct {
 	ImageDigest string `json:"imageDigest,omitempty"`
 	Runtime     string `json:"runtime,omitempty"`
 	PodUID      string `json:"podUID,omitempty"`
+	// PodNamespace is set when a container resolves to a Pod but the API does
+	// not expose a container name, which is the case for a pod sandbox.
+	PodNamespace string `json:"podNamespace,omitempty"`
 }
 
 // KubernetesIdentity identifies the workload an event belongs to.

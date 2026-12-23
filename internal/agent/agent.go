@@ -16,9 +16,11 @@ import (
 
 	"github.com/raihankhan/kubelium/internal/bpf"
 	"github.com/raihankhan/kubelium/internal/config"
+	"github.com/raihankhan/kubelium/internal/container"
 	"github.com/raihankhan/kubelium/internal/events"
 	"github.com/raihankhan/kubelium/internal/exporter"
 	"github.com/raihankhan/kubelium/internal/flow"
+	"github.com/raihankhan/kubelium/internal/kubernetes"
 	"github.com/raihankhan/kubelium/internal/process"
 )
 
@@ -34,6 +36,12 @@ type Agent struct {
 	tracker *process.Tracker
 	exp     *exporter.JSONL
 	flows   *flow.Aggregator
+
+	// Kubernetes attribution. Both are nil when kubernetes.enabled is false,
+	// and every call site must tolerate that.
+	k8sCache   *kubernetes.Cache
+	enricher   *kubernetes.Enricher
+	containers *container.CgroupResolver
 
 	// bootWall and bootMono anchor the kernel's monotonic clock to wall time,
 	// so exported timestamps are comparable across nodes.
@@ -64,6 +72,9 @@ type Options struct {
 	Out io.Writer
 	// ProcFS is injectable for tests.
 	ProcFS *process.ProcFS
+	// Kubernetes is the metadata client. Nil disables Kubernetes attribution
+	// while leaving kernel collection intact.
+	Kubernetes kubernetes.Client
 }
 
 // New builds an Agent without starting it.
@@ -99,6 +110,22 @@ func New(opts Options) (*Agent, error) {
 		TTL:        opts.Config.Flow.IdleTimeout.Duration(),
 	})
 
+	// Kubernetes metadata and container resolution are optional: a node without
+	// API access must still collect from the kernel (PLAN.md §23).
+	var (
+		k8sCache   *kubernetes.Cache
+		enricher   *kubernetes.Enricher
+		containers *container.CgroupResolver
+	)
+
+	if opts.Config.Kubernetes.Enabled {
+		k8sCache = kubernetes.NewCache(kubernetes.CacheOptions{
+			MaxPods: opts.Config.Flow.MaximumEntries,
+		})
+		enricher = kubernetes.NewEnricher(k8sCache, opts.Kubernetes, opts.Config.Agent.NodeName, log)
+		containers = container.NewCgroupResolver(enricher)
+	}
+
 	agg := flow.New(flow.Options{
 		BootID:       readBootID(),
 		MaxEntries:   opts.Config.Flow.MaximumEntries,
@@ -107,19 +134,22 @@ func New(opts Options) (*Agent, error) {
 	})
 
 	a := &Agent{
-		cfg:      opts.Config,
-		log:      log,
-		caps:     opts.Capabilities,
-		loader:   loader,
-		tracker:  tracker,
-		flows:    agg,
-		exp:      exporter.NewJSONL(opts.Out, log),
-		bootWall: time.Now(),
-		bootMono: monotonicNow(),
-		hostID:   opts.Config.Agent.HostID,
-		nodeName: opts.Config.Agent.NodeName,
-		bootID:   readBootID(),
-		started:  time.Now(),
+		cfg:        opts.Config,
+		log:        log,
+		caps:       opts.Capabilities,
+		loader:     loader,
+		tracker:    tracker,
+		flows:      agg,
+		k8sCache:   k8sCache,
+		enricher:   enricher,
+		containers: containers,
+		exp:        exporter.NewJSONL(opts.Out, log),
+		bootWall:   time.Now(),
+		bootMono:   monotonicNow(),
+		hostID:     opts.Config.Agent.HostID,
+		nodeName:   opts.Config.Agent.NodeName,
+		bootID:     readBootID(),
+		started:    time.Now(),
 	}
 
 	reader, err := NewReader(loader, ReaderOptions{
@@ -159,6 +189,18 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	for _, reason := range a.caps.DegradedReasons {
 		a.log.Warn().Str("reason", reason).Msg("degraded capability")
+	}
+
+	// Start the node-scoped Kubernetes watches. A failure is logged and
+	// collection continues from the kernel and from cache: an API server
+	// outage must never stop observation (PLAN.md §23).
+	if a.enricher != nil && a.cfg.Kubernetes.Enabled {
+		if err := a.enricher.Start(ctx); err != nil {
+			a.log.Warn().Err(err).Msg("kubernetes watch failed to start; attribution degraded")
+		} else {
+			a.log.Info().Str("node", a.cfg.Agent.NodeName).
+				Msg("node-scoped kubernetes watch started")
+		}
 	}
 
 	// Periodic flush so a long-running sensor does not sit on buffered records.
@@ -336,7 +378,68 @@ func (a *Agent) buildRecord(e *events.KernelEvent) exporter.Record {
 	rec.IdentityStatus = string(status)
 	rec.ResolutionMethod = method
 
+	// Container and Kubernetes attribution, from the cgroup path the process
+	// resolver captured. A failure here degrades to a partial identity and must
+	// never discard the kernel-observed facts above.
+	a.enrichIdentity(&rec, ident, &status, &method)
+
 	return rec
+}
+
+// enrichIdentity adds container and Kubernetes identity to a record.
+//
+// Every step is best-effort: an unavailable Kubernetes API, an unrecognised
+// cgroup layout or a pod sandbox all yield a PARTIAL identity rather than a
+// wrong one (PLAN.md §3.4, §9).
+func (a *Agent) enrichIdentity(
+	rec *exporter.Record,
+	ident events.ProcessIdentity,
+	status *events.IdentityStatus,
+	method *string,
+) {
+	if a.containers == nil {
+		return
+	}
+
+	if ident.CgroupPath == "" {
+		return
+	}
+
+	ctx := context.Background()
+
+	ctr, err := a.containers.ResolveByCgroup(ctx, ident.CgroupPath)
+	if err != nil {
+		// A host process is not a container. That is an explicit outcome, not
+		// a failure, so the record is left as-is.
+		return
+	}
+
+	rec.Container = *ctr
+	*method = *method + "+cgroup"
+
+	if a.enricher == nil {
+		return
+	}
+
+	kid := a.enricher.Identity(ctr.ID, ctr.PodUID)
+	if kid.PodUID == "" {
+		// A container with no Pod identity is still a container; the record
+		// stays partial rather than being dropped.
+		if *status == events.IdentityResolved {
+			*status = events.IdentityPartial
+		}
+		return
+	}
+
+	rec.Kubernetes = kid
+	*method = *method + "+kubernetes"
+
+	if *status == events.IdentityUnresolved || *status == events.IdentityPartial {
+		*status = events.IdentityResolved
+	}
+
+	rec.IdentityStatus = string(*status)
+	rec.ResolutionMethod = *method
 }
 
 // nextEventID returns a monotonic, per-process event identifier.
@@ -378,6 +481,8 @@ type Status struct {
 	Reader       Stats             `json:"reader"`
 	Process      process.Stats     `json:"processCache"`
 	Flows        flow.Stats        `json:"flowTable"`
+	Containers   container.Stats   `json:"containers,omitempty"`
+	Kubernetes   kubernetes.Stats  `json:"kubernetes,omitempty"`
 	Export       exporter.Stats    `json:"export"`
 	Kernel       map[string]uint64 `json:"kernelCounters,omitempty"`
 }
@@ -406,6 +511,13 @@ func (a *Agent) Status() Status {
 		st.Reader = a.reader.Stats()
 	}
 
+	if a.containers != nil {
+		st.Containers = a.containers.Stats()
+	}
+	if a.enricher != nil {
+		st.Kubernetes = a.enricher.Stats()
+	}
+
 	if kc, err := a.loader.Counters(); err == nil {
 		st.Kernel = kc
 	}
@@ -424,6 +536,12 @@ func (a *Agent) shutdown() error {
 	a.mu.Unlock()
 
 	var errs []error
+
+	if a.enricher != nil {
+		if err := a.enricher.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	if a.reader != nil {
 		if err := a.reader.Close(); err != nil {

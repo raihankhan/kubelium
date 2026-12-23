@@ -45,13 +45,27 @@ type Identity struct {
 	IsContainer bool
 }
 
-// containerIDRe matches a 64-character lowercase hex container ID.
+// prefixedContainerIDRe matches a container ID that carries an explicit runtime
+// prefix.
 //
-// The leading alternatives recognise the runtime prefixes that systemd and
-// cgroupfs drivers prepend (`cri-containerd-`, `docker-`, `containerd-`), while
-// the bare form covers the cgroupfs layout where the ID is a path component.
-var containerIDRe = regexp.MustCompile(
-	`(?:cri-containerd-|crio-|docker-|containerd-)?([0-9a-f]{64})`)
+// This is the AUTHORITATIVE form: when a path contains one, the ID is
+// unambiguous. It must be tried before the bare form, because a host-procfs
+// mount can prepend a containerd namespace directory that ALSO looks like a
+// 64-hex ID. Observed in practice:
+//
+//	0::/../0b576cf89f44.../kubelet.slice/.../cri-containerd-082e589a61e6....scope
+//	     ^^^^ containerd namespace dir (WRONG)      ^^^^ the real container ID
+//
+// Taking the first bare 64-hex match returned the namespace ID, which then
+// failed to join against the Pod's containerStatuses and silently lost
+// attribution.
+var prefixedContainerIDRe = regexp.MustCompile(
+	`(?:cri-containerd-|crio-|docker-|containerd-)([0-9a-f]{64})`)
+
+// bareContainerIDRe matches a 64-hex container ID with no runtime prefix, as in
+// the cgroupfs driver layout where the ID is a bare path component. It is only
+// used when no prefixed form is present.
+var bareContainerIDRe = regexp.MustCompile(`([0-9a-f]{64})`)
 
 // podUIDRe matches a Pod UID in either dashed or systemd-underscored form.
 //
@@ -82,9 +96,10 @@ func ParseCgroupPath(raw string) Identity {
 
 	id := Identity{}
 
-	// A 64-hex ID anywhere in the path is a container ID. Requiring the full
-	// 64 hex characters avoids matching a short systemd scope name.
-	if m := containerIDRe.FindStringSubmatch(path); m != nil {
+	// Prefer the runtime-prefixed form: it is unambiguous. Fall back to a bare
+	// 64-hex component only when no prefix is present, which is the cgroupfs
+	// layout. See prefixedContainerIDRe for why order matters.
+	if m := prefixedContainerIDRe.FindStringSubmatch(path); m != nil {
 		id.ContainerID = m[1]
 		id.IsContainer = true
 
@@ -96,6 +111,9 @@ func ParseCgroupPath(raw string) Identity {
 		case strings.Contains(path, "docker-"):
 			id.Runtime = "docker"
 		}
+	} else if m := bareContainerIDRe.FindStringSubmatch(path); m != nil {
+		id.ContainerID = m[1]
+		id.IsContainer = true
 	}
 
 	if m := podUIDRe.FindStringSubmatch(path); m != nil {
