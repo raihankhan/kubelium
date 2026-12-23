@@ -82,6 +82,8 @@ const (
 	kubeliumProgKubeliumFlwProcessExit = "kubelium_flw_process_exit"
 	kubeliumProgKubeliumFlwProcessFork = "kubelium_flw_process_fork"
 	kubeliumProgKubeliumFlwState       = "kubelium_flw_state"
+	kubeliumProgKubeliumFlwUdpSend     = "kubelium_flw_udp_send"
+	kubeliumProgKubeliumFlwUdpSendV6   = "kubelium_flw_udp_send_v6"
 )
 
 // loadKubelium returns the embedded CollectionSpec for kubelium.
@@ -132,6 +134,8 @@ type kubeliumProgramSpecs struct {
 	KubeliumFlwProcessExit *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exit"`
 	KubeliumFlwProcessFork *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_fork"`
 	KubeliumFlwState       *ebpf.ProgramSpec `ebpf:"kubelium_flw_state"`
+	KubeliumFlwUdpSend     *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send"`
+	KubeliumFlwUdpSendV6   *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send_v6"`
 }
 
 // kubeliumMapSpecs contains maps before they are loaded into the kernel.
@@ -204,6 +208,8 @@ type kubeliumPrograms struct {
 	KubeliumFlwProcessExit *ebpf.Program `ebpf:"kubelium_flw_process_exit"`
 	KubeliumFlwProcessFork *ebpf.Program `ebpf:"kubelium_flw_process_fork"`
 	KubeliumFlwState       *ebpf.Program `ebpf:"kubelium_flw_state"`
+	KubeliumFlwUdpSend     *ebpf.Program `ebpf:"kubelium_flw_udp_send"`
+	KubeliumFlwUdpSendV6   *ebpf.Program `ebpf:"kubelium_flw_udp_send_v6"`
 }
 
 func (p *kubeliumPrograms) Close() error {
@@ -214,6 +220,8 @@ func (p *kubeliumPrograms) Close() error {
 		p.KubeliumFlwProcessExit,
 		p.KubeliumFlwProcessFork,
 		p.KubeliumFlwState,
+		p.KubeliumFlwUdpSend,
+		p.KubeliumFlwUdpSendV6,
 	)
 }
 

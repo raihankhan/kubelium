@@ -346,3 +346,103 @@ func TestUnspecifiedDestinationIsRealObservation(t *testing.T) {
 	require.False(t, e.Tuple.Dest.IsZero(),
 		"0.0.0.0:19991 is a real observation, not an empty endpoint")
 }
+
+// TestFieldOffsetsMatchABI pins EVERY decoder offset against the measured
+// struct layout.
+//
+// These offsets were originally derived by hand arithmetic, and one was wrong:
+// dns_payload_len was computed as 84 but the real offset is 82. The result was
+// that every DNS payload read as empty while the kernel was writing it
+// correctly — a silent data loss that no test caught, because the event still
+// decoded and still had a valid type.
+//
+// If bpf/events.h changes, this test must be updated from a fresh offsetof()
+// dump rather than by reasoning about it.
+func TestFieldOffsetsMatchABI(t *testing.T) {
+	// Measured with gcc offsetof() on linux/arm64 and linux/amd64 (identical).
+	want := map[string]int{
+		"ktime_ns":        0,
+		"cookie":          8,
+		"cgroup_id":       16,
+		"start_boottime":  24,
+		"event_type":      32,
+		"pid":             36,
+		"tgid":            40,
+		"ppid":            44,
+		"uid":             48,
+		"gid":             52,
+		"netns_inum":      56,
+		"old_state":       60,
+		"new_state":       64,
+		"retval":          68,
+		"flags":           72,
+		"family":          76,
+		"sport":           78,
+		"dport":           80,
+		"dns_payload_len": 82,
+		"protocol":        88,
+		"saddr":           92,
+		"daddr":           108,
+		"data":            124,
+	}
+
+	got := map[string]int{
+		"ktime_ns":        offKtimeNS,
+		"cookie":          offCookie,
+		"cgroup_id":       offCgroupID,
+		"start_boottime":  offStartBoottime,
+		"event_type":      offEventType,
+		"pid":             offPID,
+		"tgid":            offTGID,
+		"ppid":            offPPID,
+		"uid":             offUID,
+		"gid":             offGID,
+		"netns_inum":      offNetnsInum,
+		"old_state":       offOldState,
+		"new_state":       offNewState,
+		"retval":          offRetval,
+		"flags":           offFlags,
+		"family":          offFamily,
+		"sport":           offSport,
+		"dport":           offDport,
+		"dns_payload_len": offDNSPayloadLen,
+		"protocol":        offProtocol,
+		"saddr":           offSaddr,
+		"daddr":           offDaddr,
+		"data":            offData,
+	}
+
+	require.Len(t, got, len(want), "offset table is incomplete")
+
+	for name, wantOff := range want {
+		gotOff, ok := got[name]
+		require.True(t, ok, "missing offset for %s", name)
+		assert.Equal(t, wantOff, gotOff,
+			"offset for %s must match the measured ABI (verify with offsetof(), not arithmetic)", name)
+	}
+}
+
+// TestDNSPayloadLengthIsReadFromCorrectOffset is the specific regression guard
+// for the off-by-two that silently dropped every DNS payload.
+func TestDNSPayloadLengthIsReadFromCorrectOffset(t *testing.T) {
+	d := NewDecoder()
+
+	raw := buildRecord(t, EventDNS, func(b []byte) {
+		le := binary.LittleEndian
+		// Write a length at the CORRECT offset, 82.
+		le.PutUint16(b[82:84], 32)
+
+		// Place recognisable bytes at the payload offset.
+		for i := 0; i < 32; i++ {
+			b[offDataDNSRaw+i] = byte(0xA0 + i%16)
+		}
+	})
+
+	e, err := d.Decode(raw)
+	require.NoError(t, err)
+
+	require.Len(t, e.DNSPayload, 32,
+		"the DNS payload length must be read from offset 82; reading 84 yields 0 and "+
+			"silently drops every DNS payload")
+	assert.Equal(t, byte(0xA0), e.DNSPayload[0])
+}

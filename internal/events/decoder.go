@@ -18,10 +18,15 @@ const EventSize = 272
 
 // Field offsets within struct kubelium_event.
 //
-// These are the measured layout from bpf/events.h. The decoder reads by explicit
-// offset with encoding/binary rather than by unsafe struct casting, so a
-// layout change fails loudly in the size test instead of silently misreading
-// fields.
+// These are MEASURED from the compiled struct with offsetof(), not derived by
+// hand. An earlier version computed dns_payload_len as 84 by arithmetic; the
+// real offset is 82, and the error made every DNS payload read as empty while
+// the kernel was writing it correctly. TestFieldOffsetsMatchABI pins every
+// offset below against offsetof(), so a hand-arithmetic slip cannot recur.
+//
+// The decoder reads by explicit offset with encoding/binary rather than by
+// unsafe struct casting, so a layout change fails loudly in a test instead of
+// silently misreading fields.
 const (
 	offKtimeNS       = 0
 	offCookie        = 8
@@ -41,7 +46,7 @@ const (
 	offFamily        = 76
 	offSport         = 78
 	offDport         = 80
-	offDNSPayloadLen = 84
+	offDNSPayloadLen = 82
 	offProtocol      = 88
 	offSaddr         = 92
 	offDaddr         = 108

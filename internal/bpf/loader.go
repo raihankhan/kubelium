@@ -26,6 +26,8 @@ const (
 	ProgProcExit  = "kubelium_flw_process_exit"
 	ProgProcFork  = "kubelium_flw_process_fork"
 	ProgState     = "kubelium_flw_state"
+	ProgUDPSend   = "kubelium_flw_udp_send"
+	ProgUDPSendV6 = "kubelium_flw_udp_send_v6"
 
 	// ProgAccept is the fexit program, valid only on kernels where
 	// inet_csk_accept takes struct proto_accept_arg (6.12+).
@@ -274,6 +276,16 @@ func (l *Loader) attachAll() {
 			name: ProgState, target: "inet_sock_set_state", mode: AttachTPBTF,
 			enabled: l.cfg.TCP.Lifecycle,
 			needed:  func(c Capabilities) bool { return c.TCPState },
+		},
+		{
+			name: ProgUDPSend, target: "udp_send_skb", mode: AttachFEntry,
+			enabled: l.cfg.UDP.Enabled,
+			needed:  func(c Capabilities) bool { return c.UDP },
+		},
+		{
+			name: ProgUDPSendV6, target: "udp_v6_send_skb", mode: AttachFEntry,
+			enabled: l.cfg.UDP.Enabled,
+			needed:  func(c Capabilities) bool { return c.UDP },
 		},
 		{
 			name: ProgProcExec, target: "sched_process_exec", mode: AttachTPBTF,

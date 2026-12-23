@@ -72,3 +72,4 @@ struct kubelium_map_agent_config agent_config SEC(".maps");
 #include "process.h"
 #include "accept.h"
 #include "state.h"
+#include "udp.h"

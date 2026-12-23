@@ -54,6 +54,11 @@ type Record struct {
 	ResolutionMethod   string `json:"resolutionMethod,omitempty"`
 
 	DNS *events.DNSObservation `json:"dns,omitempty"`
+
+	// ObservationCount is how many kernel events were folded into this record.
+	// For UDP it reflects the bounded aggregation window, since a chatty flow
+	// must not produce one record per datagram (PLAN.md §6.6).
+	ObservationCount uint64 `json:"observationCount,omitempty"`
 }
 
 // Exporter writes records somewhere.

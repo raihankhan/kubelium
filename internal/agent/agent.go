@@ -38,6 +38,10 @@ type Agent struct {
 	exp     *exporter.JSONL
 	flows   *flow.Aggregator
 
+	// udp aggregates UDP/DNS observations over a bounded window. UDP is never
+	// folded into the TCP flow table (PLAN.md §6.6).
+	udp *udpAggregator
+
 	// Kubernetes attribution. Both are nil when kubernetes.enabled is false,
 	// and every call site must tolerate that.
 	k8sCache   *kubernetes.Cache
@@ -141,6 +145,7 @@ func New(opts Options) (*Agent, error) {
 		loader:     loader,
 		tracker:    tracker,
 		flows:      agg,
+		udp:        newUDPAggregator(nil),
 		k8sCache:   k8sCache,
 		enricher:   enricher,
 		containers: containers,
@@ -234,6 +239,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.log.Warn().Err(err).Msg("export flush failed")
 			}
 
+			// Expire UDP aggregation windows.
+			a.udp.Expire(time.Now())
+
 			// Expire idle flows. A PENDING flow that expires is reported as a
 			// FAILED attempt, never as a confirmed connection (PLAN.md §13).
 			for _, f := range a.flows.Expire(time.Now()) {
@@ -263,6 +271,13 @@ func (a *Agent) handle(e *events.KernelEvent) {
 		if e.Type != events.EventProcExec {
 			return
 		}
+
+	case events.EventUDPSend, events.EventDNS:
+		// UDP is NOT a connection and must never be folded into the TCP flow
+		// table (PLAN.md §6.6). DNS additionally carries a bounded payload that
+		// is parsed here and then discarded.
+		a.handleUDP(e)
+		return
 	}
 
 	// Fold the observation into the flow table. This is where separate kernel
@@ -509,6 +524,7 @@ type Status struct {
 	Reader       Stats             `json:"reader"`
 	Process      process.Stats     `json:"processCache"`
 	Flows        flow.Stats        `json:"flowTable"`
+	UDP          UDPStats          `json:"udp"`
 	Containers   container.Stats   `json:"containers,omitempty"`
 	Kubernetes   kubernetes.Stats  `json:"kubernetes,omitempty"`
 	Export       exporter.Stats    `json:"export"`
@@ -532,6 +548,7 @@ func (a *Agent) Status() Status {
 		Maps:         a.loader.MapInfos(),
 		Process:      a.tracker.Stats(),
 		Flows:        a.flows.Stats(),
+		UDP:          a.udp.Stats(),
 		Export:       a.exp.Stats(),
 	}
 
