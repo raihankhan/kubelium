@@ -32,3 +32,15 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Build output
+/bin/
+/dist/
+
+# BPF build intermediates. The bpf2go-generated .go files under
+# internal/bpf/gen ARE committed (they embed the compiled CO-RE objects).
+*.o
+*.bpf.o
+
+# Local macOS artifacts
+.DS_Store
