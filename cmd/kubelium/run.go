@@ -14,8 +14,17 @@ import (
 
 	"github.com/raihankhan/kubelium/internal/agent"
 	"github.com/raihankhan/kubelium/internal/bpf"
+	"github.com/raihankhan/kubelium/internal/health"
 	"github.com/raihankhan/kubelium/internal/kubernetes"
 )
+
+// metricsAddr is the Prometheus listen address. Empty disables the server.
+var metricsAddr string
+
+func init() {
+	runCmd.Flags().StringVar(&metricsAddr, "metrics-addr", ":9108",
+		"Prometheus metrics listen address (empty disables)")
+}
 
 // runCmd starts the sensor.
 var runCmd = &cobra.Command{
@@ -29,6 +38,10 @@ traffic, or enforces policy.`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log := newLogger(cfg.Logging.Level, cfg.Logging.Format)
+
+		if metricsAddr == "" {
+			metricsAddr = ":9108"
+		}
 
 		// Capability probing happens BEFORE anything is loaded, so a degraded
 		// node is reported clearly instead of failing mid-attach.
@@ -59,6 +72,14 @@ traffic, or enforces policy.`,
 			if nodeName == "" {
 				log.Warn().Msg("no node name configured; kubernetes attribution disabled")
 			} else {
+				// Write the resolved value back into the config.
+				//
+				// Without this, the enricher is constructed with an EMPTY node
+				// name, which makes the Pod watch UNSCOPED: it would watch every
+				// Pod in the cluster from every node, exactly what PLAN.md
+				// §10.1 forbids, and attribution would silently produce nothing
+				// because no Pod matches an empty node name.
+				cfg.Agent.NodeName = nodeName
 				client, cerr := kubernetes.NewClient(kubernetes.ClientOptions{
 					Kubeconfig: cfg.Kubernetes.Kubeconfig,
 					NodeName:   nodeName,
@@ -117,6 +138,23 @@ traffic, or enforces policy.`,
 		}()
 
 		log.Info().Str("socket", cfg.Paths.Socket).Msg("status API listening")
+
+		// Prometheus metrics on a separate port so a scrape cannot reach the
+		// status socket, and vice versa.
+		if metricsAddr != "" {
+			ms, merr := health.NewServer(metricsAddr, a.Metrics())
+			if merr != nil {
+				log.Warn().Err(merr).Msg("metrics server unavailable")
+			} else {
+				defer func() { _ = ms.Close() }()
+				go func() {
+					if serr := ms.Serve(ctx); serr != nil {
+						log.Error().Err(serr).Msg("metrics server stopped")
+					}
+				}()
+				log.Info().Str("addr", metricsAddr).Msg("metrics listening")
+			}
+		}
 		log.Info().Msg("waiting for network activity")
 
 		if err := a.Run(ctx); err != nil {

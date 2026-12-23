@@ -61,6 +61,13 @@ func (e *Enricher) Start(ctx context.Context) error {
 		return nil
 	}
 
+	// An empty node name would produce an UNSCOPED, cluster-wide Pod watch from
+	// every node, which PLAN.md §10.1 forbids and which also matches no Pod.
+	// Refuse rather than silently degrade.
+	if e.nodeName == "" {
+		return fmt.Errorf("node name is required: a cluster-wide Pod watch per node is not permitted")
+	}
+
 	pods, err := e.client.Pods(ctx, e.nodeName)
 	if err != nil {
 		return fmt.Errorf("start node-scoped pod watch: %w", err)

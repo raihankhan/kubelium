@@ -1,0 +1,231 @@
+# KUBELIUM node sensor — default values.
+#
+# The security-relevant defaults are the MINIMUM verified to work on the tested
+# kernels (linuxkit 6.12 arm64 and 5.15 amd64). Do not widen them without
+# re-verifying.
+
+image:
+  repository: kubelium/sensor
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Node selection.
+#
+# The sensor only runs on Linux: eBPF, procfs and cgroup v2 are Linux-only.
+nodeSelector:
+  kubernetes.io/os: linux
+
+# Tolerations. A DaemonSet that cannot schedule onto a tainted node silently
+# leaves that node unobserved, so the default tolerates the common node taints
+# rather than leaving gaps in coverage.
+tolerations:
+  - operator: Exists
+
+affinity: {}
+priorityClassName: ""
+
+# Extra labels/annotations for the DaemonSet and its Pods.
+podLabels: {}
+podAnnotations: {}
+
+# --- security ----------------------------------------------------------------
+#
+# Verified minimum capability set. Do NOT add privileged: it is not required
+# and would grant far more than the sensor needs.
+securityContext:
+  # BPF loading requires root on the kernels tested. This is the one
+  # unavoidable privilege; everything else is dropped.
+  runAsUser: 0
+  runAsGroup: 0
+  # The sensor never needs to gain privileges beyond those granted at start.
+  allowPrivilegeEscalation: false
+  # No writable root filesystem: the only writable path is the emptyDir below.
+  readOnlyRootFilesystem: true
+
+capabilities:
+  drop:
+    - ALL
+  add:
+    # Load and attach BPF programs.
+    - BPF
+    # Attach performance/tracepoint programs.
+    - PERFMON
+    # Required on kernels before 5.11, where memcg accounting had not yet
+    # replaced RLIMIT_MEMLOCK. Harmless on newer kernels.
+    - SYS_RESOURCE
+    #
+    # NOT included, deliberately:
+    #   SYS_PTRACE — would permit ptrace-style inspection of other tenants'
+    #                processes. Only needed to read /proc/<pid>/exe for
+    #                processes that started before the sensor; the exec
+    #                tracepoint already supplies exePath for the rest, and
+    #                those processes report identityStatus=partial instead.
+    #   NET_ADMIN  — not needed for read-only observation.
+
+# --- host mounts -------------------------------------------------------------
+#
+# All read-only. The sensor only reads.
+hostMounts:
+  # eBPF reports INIT-NAMESPACE PIDs, so /host/proc must be the HOST procfs and
+  # hostPID must be true, or every process lookup fails.
+  procfs:
+    enabled: true
+    hostPath: /proc
+    mountPath: /host/proc
+  cgroup:
+    enabled: true
+    hostPath: /sys/fs/cgroup
+    mountPath: /sys/fs/cgroup
+  btf:
+    enabled: true
+    hostPath: /sys/kernel/btf
+    mountPath: /sys/kernel/btf
+  # NOT mounted, deliberately:
+  #   /sys/fs/bpf          — the sensor never pins programs; cilium/ebpf holds
+  #                          fds, so no bpffs is needed.
+  #   /sys/kernel/tracing  — tp_btf needs no tracefs mount. A perf-event
+  #                          tracepoint would require it, which is why tp_btf
+  #                          is used instead.
+  #   containerd socket    — container identity comes from cgroup v2 and the
+  #                          Pod's containerStatuses, so no runtime socket and
+  #                          no extra privilege.
+
+# hostPID is REQUIRED: without it /host/proc/<pid> does not match the PID the
+# kernel reported, and every process lookup fails.
+hostPID: true
+
+# --- resources ---------------------------------------------------------------
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    # Bounded so a misbehaving sensor cannot starve the node. The measured
+    # steady-state footprint is well under this.
+    cpu: 500m
+    memory: 256Mi
+
+# --- service / RBAC ----------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+# --- metrics -----------------------------------------------------------------
+metrics:
+  enabled: true
+  port: 9108
+  # A Service is optional; most users scrape the Pod directly via annotations.
+  service:
+    enabled: false
+    type: ClusterIP
+    port: 9108
+
+# --- sensor configuration ----------------------------------------------------
+config:
+  agent:
+    # nodeName is injected from the downward API at runtime, not here.
+    clusterID: ""
+    hostID: ""
+
+  ebpf:
+    enabled: true
+    tcp:
+      connect: true
+      accept: true
+      lifecycle: true
+    udp:
+      enabled: true
+    dns:
+      enabled: true
+
+  process:
+    enabled: true
+    executable: true
+    systemd: true
+    # Process ARGUMENTS are never collected. The sensor rejects a config that
+    # enables this.
+    arguments: false
+
+  container:
+    enabled: true
+    runtime: containerd
+
+  kubernetes:
+    enabled: true
+    # MUST stay true. A per-node full-cluster Pod watch would put one watch per
+    # node on the API server.
+    nodeScoped: true
+
+  flow:
+    aggregationWindow: 5s
+    idleTimeout: 60s
+    maximumEntries: 100000
+
+  export:
+    mode: stdout
+    format: jsonl
+
+  buffer:
+    maximumMemoryMB: 64
+    maximumDiskMB: 256
+
+  logging:
+    level: info
+    format: json
+
+  paths:
+    procfs: /host/proc
+    cgroupfs: /sys/fs/cgroup
+    btf: /sys/kernel/btf/vmlinux
+    socket: /var/run/kubelium/kubelium.sock
+
+# --- probes ------------------------------------------------------------------
+#
+# The probe endpoints are served by the metrics server. They report process
+# liveness, not feature health: a degraded node must still be scraped, because
+# kubelium_degraded_reasons is how an operator learns about it.
+probes:
+  liveness:
+    enabled: true
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# --- upgrade -----------------------------------------------------------------
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    # One node at a time, so a bad release cannot remove observation from the
+    # whole fleet at once.
+    maxUnavailable: 1
+
+# Graceful shutdown: the sensor flushes buffered records and detaches programs.
+terminationGracePeriodSeconds: 30
+
+podSecurityContext:
+  # The sensor needs no host filesystem access beyond the explicit mounts.
+  fsGroup: 0
+  seccompProfile:
+    # Unconfined is required: loading BPF programs is not permitted under the
+    # RuntimeDefault seccomp profile.
+    type: Unconfined
+
+extraArgs: []
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []

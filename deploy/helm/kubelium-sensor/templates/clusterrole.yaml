@@ -1,0 +1,46 @@
+{{- if .Values.rbac.create }}
+# READ-ONLY RBAC. There are deliberately NO write verbs anywhere: the sensor
+# observes, it never changes cluster state (PLAN.md §18, §24).
+#
+# The Pod and Service watch is NODE-SCOPED by a fieldSelector, so the API
+# server only sends this node's Pods. A per-node full-cluster watch is not
+# permitted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kubelium-sensor.fullname" . }}
+  labels:
+    {{- include "kubelium-sensor.labels" . | nindent 4 }}
+rules:
+  # Node-scoped Pod watch, and the owner references it carries.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  # Services are watched to map a destination ClusterIP to a Service. There is
+  # no API to ask "which Service owns this IP", so a watch is required.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  # EndpointSlices carry the Pod backing an endpoint.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  # Owner-chain resolution: Pod -> ReplicaSet -> Deployment. These are fetched
+  # LAZILY (one GET per distinct controller, cached), not watched, so a
+  # cluster-wide controller watch per node is avoided.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  # Node name verification and version reporting.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  #
+  # Deliberately NOT granted:
+  #   secrets        — never read
+  #   pods/exec      — never used
+  #   any write verb — the sensor is observation-only
+{{- end }}

@@ -1,0 +1,28 @@
+apiVersion: v2
+name: kubelium-sensor
+description: |
+  KUBELIUM eBPF node sensor. Observes process-attributed network activity
+  directly from kernel eBPF programs and emits normalized JSON locally.
+
+  The sensor is observation-only: it never drops packets, modifies sockets,
+  redirects traffic, or enforces policy.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.31.0-0"
+home: https://github.com/raihankhan/kubelium
+sources:
+  - https://github.com/raihankhan/kubelium
+maintainers:
+  - name: kubelium
+keywords:
+  - ebpf
+  - network
+  - observability
+  - security
+  - daemonset
+annotations:
+  # The sensor reads kernel state, so it must not be treated as a normal
+  # stateless workload.
+  kubelium.io/requires-btf: "true"
+  kubelium.io/observation-only: "true"

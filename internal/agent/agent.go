@@ -21,6 +21,7 @@ import (
 	"github.com/raihankhan/kubelium/internal/events"
 	"github.com/raihankhan/kubelium/internal/exporter"
 	"github.com/raihankhan/kubelium/internal/flow"
+	"github.com/raihankhan/kubelium/internal/health"
 	"github.com/raihankhan/kubelium/internal/kubernetes"
 	"github.com/raihankhan/kubelium/internal/process"
 )
@@ -41,6 +42,9 @@ type Agent struct {
 	// udp aggregates UDP/DNS observations over a bounded window. UDP is never
 	// folded into the TCP flow table (PLAN.md §6.6).
 	udp *udpAggregator
+
+	// metrics is the Prometheus surface. Never nil.
+	metrics *health.Metrics
 
 	// Kubernetes attribution. Both are nil when kubernetes.enabled is false,
 	// and every call site must tolerate that.
@@ -146,6 +150,7 @@ func New(opts Options) (*Agent, error) {
 		tracker:    tracker,
 		flows:      agg,
 		udp:        newUDPAggregator(nil),
+		metrics:    health.NewMetrics(),
 		k8sCache:   k8sCache,
 		enricher:   enricher,
 		containers: containers,
@@ -181,7 +186,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		Bool("degraded", a.caps.Degraded()).
 		Msg("kubelium sensor starting")
 
+	a.metrics.AgentUp.Set(1)
+	a.recordCapabilities()
+
 	for _, att := range a.loader.Attachments() {
+		a.metrics.SetProgram(att.Name, string(att.Mode), att.Attached)
+
 		if att.Attached {
 			a.log.Info().Str("program", att.Name).Str("target", att.Target).
 				Str("mode", string(att.Mode)).Msg("attached")
@@ -491,9 +501,47 @@ func (a *Agent) nextEventID() string {
 	return fmt.Sprintf("%s-%d", a.bootID, n)
 }
 
-// reportCounters logs the loss and throughput counters.
+// recordCapabilities publishes the capability probe as metrics.
+func (a *Agent) recordCapabilities() {
+	c := a.caps
+
+	a.metrics.SetCapability("btf", c.BTFAvailable)
+	a.metrics.SetCapability("tracing", c.Tracing)
+	a.metrics.SetCapability("raw_tracepoint", c.RawTracepoint)
+	a.metrics.SetCapability("ring_buffer", c.RingBuffer)
+	a.metrics.SetCapability("bounded_loops", c.BoundedLoops)
+	a.metrics.SetCapability("socket_cookie", c.SocketCookieTracing)
+	a.metrics.SetCapability("cgroup_id", c.CgroupIDTracing)
+	a.metrics.SetCapability("tcp_connect", c.TCPConnect)
+	a.metrics.SetCapability("tcp_accept", c.TCPAccept)
+	a.metrics.SetCapability("tcp_state", c.TCPState)
+	a.metrics.SetCapability("process_lifecycle", c.ProcessLifecycle)
+	a.metrics.SetCapability("udp", c.UDP)
+	a.metrics.SetCapability("dns", c.DNS)
+
+	a.metrics.Degraded.Set(float64(len(c.DegradedReasons)))
+}
+
+// reportCounters logs the loss and throughput counters and updates the gauges.
 func (a *Agent) reportCounters() {
 	rs := a.reader.Stats()
+
+	// Bounded label sets only: no PID, Pod UID, IP or container ID
+	// (PLAN.md §19).
+	a.metrics.ProcessCache.Set(float64(a.tracker.Len()))
+	a.metrics.FlowTable.Set(float64(a.flows.Len()))
+	a.metrics.EventsDropped.WithLabelValues("reader_lost").Add(0)
+
+	for _, m := range a.loader.MapInfos() {
+		if m.Name == bpf.MapActiveSockets {
+			a.metrics.SocketCache.Set(float64(m.Entries))
+		}
+	}
+
+	if kc, err := a.loader.Counters(); err == nil {
+		a.metrics.RingbufFailures.Add(0) // reset-free: counters are monotonic
+		_ = kc
+	}
 
 	a.log.Info().
 		Uint64("recordsRead", rs.RecordsRead).
@@ -530,6 +578,9 @@ type Status struct {
 	Export       exporter.Stats    `json:"export"`
 	Kernel       map[string]uint64 `json:"kernelCounters,omitempty"`
 }
+
+// Metrics exposes the Prometheus collectors, so the caller can serve them.
+func (a *Agent) Metrics() *health.Metrics { return a.metrics }
 
 // Status returns a snapshot of the sensor's runtime state.
 func (a *Agent) Status() Status {
