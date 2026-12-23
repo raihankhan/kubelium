@@ -188,6 +188,10 @@ static __always_inline int handle_connect(struct sock *sk, struct sockaddr *uadd
 	ctx.generation = 0;
 	__builtin_memcpy(ctx.daddr, daddr, sizeof(ctx.daddr));
 
+	/* Capture comm here, while the owning process is the current task. A state
+	 * event cannot obtain it safely later. */
+	bpf_get_current_comm(&ctx.comm, sizeof(ctx.comm));
+
 	if (bpf_map_update_elem(&active_sockets, &cookie, &ctx, BPF_ANY) != 0)
 		counter_inc(KUBELIUM_COUNTER_MAP_UPDATE_FAIL);
 

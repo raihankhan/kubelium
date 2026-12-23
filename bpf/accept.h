@@ -152,6 +152,9 @@ static __always_inline void emit_accept(struct sock *sk, __s32 retval)
 	__builtin_memcpy(ctx.saddr, saddr, sizeof(ctx.saddr));
 	__builtin_memcpy(ctx.daddr, daddr, sizeof(ctx.daddr));
 
+	/* Capture comm here, while the accepting process is the current task. */
+	bpf_get_current_comm(&ctx.comm, sizeof(ctx.comm));
+
 	if (bpf_map_update_elem(&active_sockets, &cookie, &ctx, BPF_ANY) != 0)
 		counter_inc(KUBELIUM_COUNTER_MAP_UPDATE_FAIL);
 }

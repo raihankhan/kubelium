@@ -182,9 +182,20 @@ struct kubelium_sock_ctx {
 	/* --- byte arrays --- */
 	__u8 saddr[16];
 	__u8 daddr[16];
+
+	/*
+	 * Task comm, captured by the connect/accept program that observed the
+	 * owning process.
+	 *
+	 * Without this, a state transition could not carry comm: the correlation
+	 * entry is the only identity source for a state event (a state transition
+	 * may run in a different execution context than the socket's owner, so
+	 * bpf_get_current_comm() there would report the WRONG process).
+	 */
+	char comm[KUBELIUM_TASK_COMM_LEN];
 };
 
-_Static_assert(sizeof(struct kubelium_sock_ctx) == 112,
+_Static_assert(sizeof(struct kubelium_sock_ctx) == 128,
 	       "kubelium_sock_ctx ABI size changed; update the Go mirror");
 
 /* Process identity cache entry, keyed by init-namespace TGID. */

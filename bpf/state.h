@@ -195,6 +195,7 @@ int BPF_PROG(kubelium_flw_state, struct sock *sk, int oldstate, int newstate)
 		e->cgroup_id = corr->cgroup_id;
 		e->start_boottime = corr->start_boottime;
 		e->netns_inum = corr->netns_inum;
+		__builtin_memcpy(e->data.proc.comm, corr->comm, sizeof(e->data.proc.comm));
 	}
 
 	bpf_ringbuf_submit(e, 0);

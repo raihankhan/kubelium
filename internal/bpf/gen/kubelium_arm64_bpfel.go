@@ -63,6 +63,7 @@ type kubeliumKubeliumSockCtx struct {
 	ReservedU82   uint8
 	Saddr         [16]uint8
 	Daddr         [16]uint8
+	Comm          [16]int8
 	_             [4]byte
 }
 

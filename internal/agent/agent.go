@@ -18,6 +18,7 @@ import (
 	"github.com/raihankhan/kubelium/internal/config"
 	"github.com/raihankhan/kubelium/internal/events"
 	"github.com/raihankhan/kubelium/internal/exporter"
+	"github.com/raihankhan/kubelium/internal/flow"
 	"github.com/raihankhan/kubelium/internal/process"
 )
 
@@ -32,6 +33,7 @@ type Agent struct {
 	reader  *Reader
 	tracker *process.Tracker
 	exp     *exporter.JSONL
+	flows   *flow.Aggregator
 
 	// bootWall and bootMono anchor the kernel's monotonic clock to wall time,
 	// so exported timestamps are comparable across nodes.
@@ -97,12 +99,20 @@ func New(opts Options) (*Agent, error) {
 		TTL:        opts.Config.Flow.IdleTimeout.Duration(),
 	})
 
+	agg := flow.New(flow.Options{
+		BootID:       readBootID(),
+		MaxEntries:   opts.Config.Flow.MaximumEntries,
+		IdleTimeout:  opts.Config.Flow.IdleTimeout.Duration(),
+		FlowIDPrefix: "flow",
+	})
+
 	a := &Agent{
 		cfg:      opts.Config,
 		log:      log,
 		caps:     opts.Capabilities,
 		loader:   loader,
 		tracker:  tracker,
+		flows:    agg,
 		exp:      exporter.NewJSONL(opts.Out, log),
 		bootWall: time.Now(),
 		bootMono: monotonicNow(),
@@ -181,6 +191,16 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.log.Warn().Err(err).Msg("export flush failed")
 			}
 
+			// Expire idle flows. A PENDING flow that expires is reported as a
+			// FAILED attempt, never as a confirmed connection (PLAN.md §13).
+			for _, f := range a.flows.Expire(time.Now()) {
+				if rec := a.buildFlowRecord(f); rec != nil {
+					if err := a.exp.Write(*rec); err != nil {
+						a.log.Warn().Err(err).Msg("expired flow export failed")
+					}
+				}
+			}
+
 		case <-reportTick.C:
 			a.reportCounters()
 		}
@@ -202,11 +222,27 @@ func (a *Agent) handle(e *events.KernelEvent) {
 		}
 	}
 
-	rec := a.buildRecord(e)
+	// Fold the observation into the flow table. This is where separate kernel
+	// observations become a connection record (PLAN.md §3.2, §13).
+	if f := a.flows.Consume(e, a.eventTime(e)); f != nil {
+		if rec := a.buildFlowRecord(f); rec != nil {
+			if err := a.exp.Write(*rec); err != nil {
+				a.log.Warn().Err(err).Msg("flow export failed")
+			}
+		}
+	}
 
+	// The raw observation is still exported, so a consumer can see the
+	// individual kernel facts as well as the aggregate.
+	rec := a.buildRecord(e)
 	if err := a.exp.Write(rec); err != nil {
 		a.log.Warn().Err(err).Msg("export failed")
 	}
+}
+
+// eventTime converts a kernel monotonic timestamp to wall time.
+func (a *Agent) eventTime(e *events.KernelEvent) time.Time {
+	return e.MonotonicTime(a.bootWall, a.bootMono)
 }
 
 // buildRecord converts a kernel event into an exportable record.
@@ -341,6 +377,7 @@ type Status struct {
 	Maps         []bpf.MapInfo     `json:"maps"`
 	Reader       Stats             `json:"reader"`
 	Process      process.Stats     `json:"processCache"`
+	Flows        flow.Stats        `json:"flowTable"`
 	Export       exporter.Stats    `json:"export"`
 	Kernel       map[string]uint64 `json:"kernelCounters,omitempty"`
 }
@@ -361,6 +398,7 @@ func (a *Agent) Status() Status {
 		Attachments:  a.loader.Attachments(),
 		Maps:         a.loader.MapInfos(),
 		Process:      a.tracker.Stats(),
+		Flows:        a.flows.Stats(),
 		Export:       a.exp.Stats(),
 	}
 

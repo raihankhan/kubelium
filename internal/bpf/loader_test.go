@@ -88,7 +88,7 @@ func TestMapGeometryMatchesABI(t *testing.T) {
 		valSize uint32
 		maxEnt  uint32
 	}{
-		{MapActiveSockets, 8, 112, 65536},
+		{MapActiveSockets, 8, 128, 65536},
 		{MapProcessState, 4, 192, 16384},
 		{MapAgentConfig, 4, 32, 1},
 		{MapAgentCounters, 4, 8, 32},

@@ -81,6 +81,8 @@ func NewAPIServer(a *Agent, path string, log zerolog.Logger) (*APIServer, error)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
 	mux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
+	mux.HandleFunc("GET /v1/flows", s.handleFlows)
+	mux.HandleFunc("GET /v1/flows/stream", s.handleFlowStream)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 
 	s.srv = &http.Server{

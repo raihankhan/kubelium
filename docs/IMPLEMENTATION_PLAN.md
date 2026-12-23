@@ -662,14 +662,25 @@ cache growth.
 7. `govulncheck` cannot currently scan a go1.27 build (tooling limitation, §5.3); the project is
    pinned to go1.26.12 so it can be scanned.
 8. IPv6 UDP **is** supported via `fentry/udp_v6_send_skb` (§2.6.1) — not a limitation.
-9. **`inet_csk_accept` requires two compiled programs** (v5 and v6 signature) selected at runtime
-   (§2.12.1). Only one is ever attached.
-10. **Verified only on linuxkit 6.12 / arm64.** The 5.10 / 5.15 / 6.1 amd64 production kernels are
-    **not** empirically verified — they are designed for via CO-RE + runtime probing, and must be
-    validated on real nodes before any production claim (`PLAN.md` §27.18).
-11. **No BTF ⇒ no CO-RE.** Nodes without `/sys/kernel/btf/vmlinux` cannot run the sensor's kernel
+9. **`inet_csk_accept` has NO fallback for pre-6.12 kernels.** Three options were tested and
+   rejected on evidence: a pre-6.12 fexit variant (signature unverifiable here, and a wrong guess
+   fails the *entire* object load), kretprobe (needs `PT_REGS_RC`, an architecture-specific
+   `pt_regs` field that a single `vmlinux.h` cannot satisfy), and `security_socket_accept`
+   (signature-stable, but `newsock->sk` reads back NULL). On a pre-6.12 kernel `tcp.accept` is
+   reported **unavailable with a reason** and the rest of the sensor runs. See `bpf/accept.h`.
+10. **amd64 is UNVERIFIED and cannot be verified on this machine.** The local environment is
+    linuxkit 6.12 / arm64. Containers share the host kernel, so an `--platform linux/amd64`
+    container still runs on the arm64 kernel — verified: `uname -r` reports
+    `6.12.76-linuxkit` and its BTF has the arm64 `pt_regs` shape. Real amd64 testing requires
+    QEMU, a cloud node, or an amd64 host. **No production-readiness claim may be made for amd64
+    until it runs on a real amd64 kernel** (`PLAN.md` §27.18).
+11. **`vmlinux.h` is architecture-specific.** It is generated from a real kernel's BTF, so an
+    arm64-derived header cannot build for amd64 (`no member named 'ax' in 'struct pt_regs'`).
+    A per-architecture header is required before amd64 support can be claimed. The current
+    `bpf/headers/vmlinux.h` is arm64-derived.
+12. **No BTF ⇒ no CO-RE.** Nodes without `/sys/kernel/btf/vmlinux` cannot run the sensor's kernel
     programs; this is reported, not worked around.
-12. Kernel **5.10 (EKS AL2)** is a secondary target and may lose `tp_btf`-dependent features if
+13. Kernel **5.10 (EKS AL2)** is a secondary target and may lose `tp_btf`-dependent features if
     tracepoint BTF is absent.
 
 ---
