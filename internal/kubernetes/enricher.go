@@ -101,7 +101,15 @@ func (e *Enricher) Start(ctx context.Context) error {
 }
 
 // consumeServices folds Service and EndpointSlice updates into the cache.
+//
+// The channel is obtained ONCE, outside the loop. serviceWatcher.Updates()
+// merges two internal channels into a fresh one and starts a goroutine per
+// call, so calling it in the select expression of a loop would spawn a new
+// goroutine every iteration and drop every update: each new channel starts
+// empty while the previous one is abandoned.
 func (e *Enricher) consumeServices(ctx context.Context, w ServiceWatcher, stop chan struct{}) {
+	updates := w.Updates()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -109,7 +117,7 @@ func (e *Enricher) consumeServices(ctx context.Context, w ServiceWatcher, stop c
 		case <-stop:
 			return
 
-		case upd, ok := <-w.Updates():
+		case upd, ok := <-updates:
 			if !ok {
 				e.log.Warn().Msg("service watch closed; continuing from cache")
 				return
@@ -137,6 +145,10 @@ func (e *Enricher) trackStop(stop chan struct{}) {
 
 // consumePods folds Pod updates into the cache.
 func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan struct{}) {
+	// Obtained once: a watcher is free to return a fresh channel per call, and
+	// re-evaluating this in the select would abandon updates.
+	updates := w.Updates()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -144,7 +156,7 @@ func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan stru
 		case <-stop:
 			return
 
-		case upd, ok := <-w.Updates():
+		case upd, ok := <-updates:
 			if !ok {
 				// The watch channel closed. Collection continues from cache.
 				e.log.Warn().Msg("pod watch closed; continuing from cache")
@@ -168,16 +180,6 @@ func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan stru
 				e.mu.Unlock()
 			}
 
-		default:
-			// Non-blocking drain with a short pause so a quiet cluster does not
-			// spin a CPU.
-			select {
-			case <-ctx.Done():
-				return
-			case <-stop:
-				return
-			case <-time.After(50 * time.Millisecond):
-			}
 		}
 	}
 }
