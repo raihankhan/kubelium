@@ -26,9 +26,13 @@ type Enricher struct {
 
 	nodeName string
 
-	mu      sync.Mutex
-	started bool
-	stopped []chan struct{}
+	// workloads resolves controller objects lazily, for owner-chain walking.
+	workloads *lazyWorkloadWatcher
+
+	mu         sync.Mutex
+	started    bool
+	stopped    []chan struct{}
+	svcUpdates uint64
 
 	// Counters.
 	updates    uint64
@@ -67,11 +71,62 @@ func (e *Enricher) Start(ctx context.Context) error {
 
 	go e.consumePods(ctx, pods, stop)
 
+	// Services and EndpointSlices are watched because a destination IP cannot be
+	// mapped to a Service with a point GET: there is no API to ask "which
+	// Service owns this ClusterIP". These are small, bounded object counts, so
+	// one watch per node is acceptable; the Pod watch stays node-scoped.
+	if svc, serr := e.client.Services(ctx); serr != nil {
+		e.log.Warn().Err(serr).Msg("service watch unavailable; service attribution degraded")
+	} else {
+		svcStop := make(chan struct{})
+		e.trackStop(svcStop)
+		go e.consumeServices(ctx, svc, svcStop)
+	}
+
+	// Controller objects are resolved LAZILY, not watched: a cluster-wide
+	// controller watch per node is what PLAN.md §10.1 forbids.
+	if ww, werr := e.client.Workloads(ctx); werr != nil {
+		e.log.Warn().Err(werr).Msg("workload resolver unavailable; owner chain degraded")
+	} else if lw, ok := ww.(*lazyWorkloadWatcher); ok {
+		e.mu.Lock()
+		e.workloads = lw
+		e.mu.Unlock()
+	}
+
 	e.mu.Lock()
 	e.started = true
 	e.mu.Unlock()
 
 	return nil
+}
+
+// consumeServices folds Service and EndpointSlice updates into the cache.
+func (e *Enricher) consumeServices(ctx context.Context, w ServiceWatcher, stop chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+
+		case upd, ok := <-w.Updates():
+			if !ok {
+				e.log.Warn().Msg("service watch closed; continuing from cache")
+				return
+			}
+
+			e.mu.Lock()
+			e.svcUpdates++
+			e.mu.Unlock()
+
+			switch {
+			case upd.Service != nil:
+				e.cache.UpsertService(*upd.Service)
+			case upd.Endpoint != nil:
+				e.cache.UpsertEndpointSlice(*upd.Endpoint)
+			}
+		}
+	}
 }
 
 func (e *Enricher) trackStop(stop chan struct{}) {
@@ -182,6 +237,11 @@ func mapErr(err error) error {
 
 // Identity returns the Kubernetes identity for a container ID, falling back to
 // the Pod UID for a sandbox.
+//
+// The owner chain is resolved LAZILY: a Pod's ownerReference names its
+// controller, so each DISTINCT controller is fetched at most once and cached.
+// This avoids the cluster-wide controller watch per node that PLAN.md §10.1
+// forbids, while still completing Pod -> ReplicaSet -> Deployment.
 func (e *Enricher) Identity(containerID, podUID string) events.KubernetesIdentity {
 	pod, err := e.cache.ResolveByContainerID(containerID)
 	if err != nil && podUID != "" {
@@ -191,7 +251,44 @@ func (e *Enricher) Identity(containerID, podUID string) events.KubernetesIdentit
 		return events.KubernetesIdentity{}
 	}
 
-	return e.cache.ToKubernetesIdentity(pod)
+	e.mu.Lock()
+	ww := e.workloads
+	e.mu.Unlock()
+
+	id := e.cache.ToKubernetesIdentity(pod)
+
+	// Walk the owner chain beyond what the cache already knows.
+	if ww != nil && id.WorkloadKind != "" && id.WorkloadKind != "Pod" {
+		kind, name := id.WorkloadKind, id.WorkloadName
+
+		const maxDepth = 5
+		for depth := 0; depth < maxDepth; depth++ {
+			w, ok := ww.ResolveOwner(context.Background(), kind, pod.Namespace, name)
+			if !ok || w == nil {
+				break
+			}
+
+			var next *OwnerRef
+			for i := range w.Owners {
+				if w.Owners[i].Controller {
+					next = &w.Owners[i]
+					break
+				}
+			}
+			if next == nil {
+				break
+			}
+
+			// Feed the resolved controller into the cache so a later lookup is
+			// a cache hit.
+			e.cache.UpsertWorkload(*w)
+
+			kind, name = next.Kind, next.Name
+			id.WorkloadKind, id.WorkloadName = kind, name
+		}
+	}
+
+	return id
 }
 
 // IdentityByIP resolves an IP to a Pod identity, time-aware.

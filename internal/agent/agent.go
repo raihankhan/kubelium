@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -434,12 +435,39 @@ func (a *Agent) enrichIdentity(
 	rec.Kubernetes = kid
 	*method = *method + "+kubernetes"
 
+	// The destination may be a Service ClusterIP rather than a Pod IP.
+	if dest := rec.Destination; dest != "" {
+		if host, _, splitErr := net.SplitHostPort(dest); splitErr == nil {
+			a.attributeService(rec, host, time.Now())
+		}
+	}
+
 	if *status == events.IdentityUnresolved || *status == events.IdentityPartial {
 		*status = events.IdentityResolved
 	}
 
 	rec.IdentityStatus = string(*status)
 	rec.ResolutionMethod = *method
+}
+
+// attributeService resolves a DESTINATION IP to a Service.
+//
+// The original socket destination is always preserved separately: an inferred
+// Service identity is enrichment, never a replacement for what the kernel
+// actually observed (PLAN.md §10.4).
+func (a *Agent) attributeService(rec *exporter.Record, destIP string, at time.Time) {
+	if a.enricher == nil || destIP == "" {
+		return
+	}
+
+	svc, err := a.enricher.ServiceForIP(destIP)
+	if err != nil || svc == nil {
+		// Not a ClusterIP, or ambiguous. Either way the raw destination stands.
+		return
+	}
+
+	rec.Kubernetes.ServiceName = svc.Name
+	rec.Kubernetes.ServiceNS = svc.Namespace
 }
 
 // nextEventID returns a monotonic, per-process event identifier.

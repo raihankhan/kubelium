@@ -38,6 +38,9 @@ type clientsetClient struct {
 	nodeName string
 	resync   time.Duration
 
+	// workloads is the lazy controller resolver, created on first use.
+	workloads *workloadGetter
+
 	mu      sync.Mutex
 	stopped []chan struct{}
 	closed  bool
@@ -160,14 +163,31 @@ func (c *clientsetClient) Pods(ctx context.Context, nodeName string) (PodWatcher
 	return w, nil
 }
 
-// Workloads returns a watcher for the controller objects used in owner chains.
+// Workloads returns a lazy controller resolver.
+//
+// A cluster-wide watch of every controller per node is exactly what PLAN.md
+// §10.1 forbids, so controllers are fetched on demand: one GET per DISTINCT
+// owner, cached, with negative caching. The number of GETs is bounded by the
+// number of distinct controllers on the node, not by cluster size.
 func (c *clientsetClient) Workloads(ctx context.Context) (WorkloadWatcher, error) {
-	return &noopWorkloadWatcher{updates: make(chan WorkloadUpdate)}, nil
+	if c.workloads == nil {
+		c.workloads = newWorkloadGetter(c)
+	}
+	return &lazyWorkloadWatcher{getter: c.workloads}, nil
 }
 
 // Services returns a watcher for Services and EndpointSlices.
 func (c *clientsetClient) Services(ctx context.Context) (ServiceWatcher, error) {
-	return &noopServiceWatcher{updates: make(chan ServiceUpdate)}, nil
+	w, err := newServiceWatcher(ctx, c)
+	if err != nil {
+		return nil, fmt.Errorf("start service watch: %w", err)
+	}
+
+	stop := make(chan struct{})
+	c.trackStop(stop)
+	w.run(stop)
+
+	return w, nil
 }
 
 func (c *clientsetClient) trackStop(stop chan struct{}) {
@@ -236,28 +256,6 @@ func (w *podWatcher) HasSynced() bool {
 	}
 	return w.informer.HasSynced()
 }
-
-// noopWorkloadWatcher reports no updates.
-//
-// Owner-chain resolution degrades gracefully when controller objects are not
-// cached: the chain is reported as far as it is known, which is a partial
-// answer rather than a wrong one (PLAN.md §10.3).
-type noopWorkloadWatcher struct {
-	updates chan WorkloadUpdate
-}
-
-func (w *noopWorkloadWatcher) Updates() <-chan WorkloadUpdate { return w.updates }
-func (w *noopWorkloadWatcher) Err() error                     { return nil }
-func (w *noopWorkloadWatcher) HasSynced() bool                { return true }
-
-// noopServiceWatcher is the equivalent placeholder for Services.
-type noopServiceWatcher struct {
-	updates chan ServiceUpdate
-}
-
-func (w *noopServiceWatcher) Updates() <-chan ServiceUpdate { return w.updates }
-func (w *noopServiceWatcher) Err() error                    { return nil }
-func (w *noopServiceWatcher) HasSynced() bool               { return true }
 
 // podToInfo converts a corev1.Pod into the sensor's own shape.
 //
