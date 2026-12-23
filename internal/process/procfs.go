@@ -123,15 +123,15 @@ func clockTicks(procRoot string) (uint64, error) {
 
 // Stat is the parsed content of /proc/<pid>/stat.
 type Stat struct {
-	PID           uint32
-	Comm          string
-	State         byte
-	PPID          uint32
-	PGID          uint32
-	SessionID     uint32
-	TTY           int32
+	PID            uint32
+	Comm           string
+	State          byte
+	PPID           uint32
+	PGID           uint32
+	SessionID      uint32
+	TTY            int32
 	StartTimeTicks uint64
-	NumThreads    uint32
+	NumThreads     uint32
 }
 
 // StartTimeNS converts the tick-valued start time to nanoseconds, so it can be
@@ -238,10 +238,27 @@ func parseStat(content string) (*Stat, error) {
 	return st, nil
 }
 
+// ErrExeUnreadable means /proc/<pid>/exe could not be read because the sensor
+// lacks CAP_SYS_PTRACE.
+//
+// This is a PRIVILEGE boundary, not a failure: reading another process's exe
+// symlink requires CAP_SYS_PTRACE, while comm, cgroup and stat do not. The
+// sensor therefore reports a PARTIAL identity rather than either requesting the
+// capability or pretending the path is unknown.
+//
+// See docs/IMPLEMENTATION_PLAN.md §6.1 for why the capability set is kept
+// minimal.
+var ErrExeUnreadable = errors.New("exe symlink unreadable: CAP_SYS_PTRACE required")
+
 // ReadExe returns the resolved executable path for a process.
 //
 // The symlink is read rather than the file, so the kernel's view of the path is
 // used (which survives a deleted-on-disk binary and reports the real path).
+//
+// Reading /proc/<pid>/exe for a process owned by another user requires
+// CAP_SYS_PTRACE. Verified on linuxkit 6.12/arm64: without it, comm, cgroup and
+// stat are all readable but exe is not. Callers must treat ErrExeUnreadable as a
+// partial identity, not an error.
 func (p *ProcFS) ReadExe(pid uint32) (string, error) {
 	path := filepath.Join(p.Root, strconv.FormatUint(uint64(pid), 10), "exe")
 
@@ -250,11 +267,8 @@ func (p *ProcFS) ReadExe(pid uint32) (string, error) {
 		if os.IsNotExist(err) {
 			return "", ErrProcessGone
 		}
-		// EACCES happens when the process is owned by another user and the
-		// sensor lacks the capability to read it. That is a partial identity,
-		// not a failure.
-		if errors.Is(err, os.ErrPermission) {
-			return "", nil
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EPERM) {
+			return "", ErrExeUnreadable
 		}
 		return "", fmt.Errorf("readlink %s: %w", path, err)
 	}

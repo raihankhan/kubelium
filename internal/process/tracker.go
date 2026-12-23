@@ -57,13 +57,14 @@ type Tracker struct {
 	ttl time.Duration
 
 	// Counters, exposed via the health surface.
-	lookups      uint64
-	hits         uint64
-	misses       uint64
-	pidReuse     uint64
-	evictions    uint64
-	partial      uint64
-	procfsErrors uint64
+	lookups       uint64
+	hits          uint64
+	misses        uint64
+	pidReuse      uint64
+	evictions     uint64
+	partial       uint64
+	procfsErrors  uint64
+	exeUnreadable uint64
 }
 
 // TrackerOptions configures a Tracker.
@@ -265,6 +266,15 @@ func (t *Tracker) resolveFromProcFS(pid uint32, startBoottime uint64) (*events.P
 
 	if exe, err := t.fs.ReadExe(pid); err == nil {
 		ident.ExePath = exe
+	} else if errors.Is(err, ErrExeUnreadable) {
+		// The sensor lacks CAP_SYS_PTRACE. This is an expected privilege
+		// boundary, not a failure: comm, cgroup and stat were all readable, so
+		// the identity is partial rather than unresolved. Requesting
+		// SYS_PTRACE would widen the sensor's privilege for a single optional
+		// field.
+		t.mu.Lock()
+		t.exeUnreadable++
+		t.mu.Unlock()
 	} else if !errors.Is(err, ErrProcessGone) {
 		t.mu.Lock()
 		t.procfsErrors++
@@ -384,15 +394,16 @@ func (t *Tracker) Len() int {
 
 // Stats is a snapshot of the tracker's counters.
 type Stats struct {
-	Entries      int    `json:"entries"`
-	MaxEntries   int    `json:"maxEntries"`
-	Lookups      uint64 `json:"lookups"`
-	Hits         uint64 `json:"hits"`
-	Misses       uint64 `json:"misses"`
-	PIDReuse     uint64 `json:"pidReuseDetections"`
-	Evictions    uint64 `json:"evictions"`
-	Partial      uint64 `json:"partialResolutions"`
-	ProcfsErrors uint64 `json:"procfsErrors"`
+	Entries       int    `json:"entries"`
+	MaxEntries    int    `json:"maxEntries"`
+	Lookups       uint64 `json:"lookups"`
+	Hits          uint64 `json:"hits"`
+	Misses        uint64 `json:"misses"`
+	PIDReuse      uint64 `json:"pidReuseDetections"`
+	Evictions     uint64 `json:"evictions"`
+	Partial       uint64 `json:"partialResolutions"`
+	ProcfsErrors  uint64 `json:"procfsErrors"`
+	ExeUnreadable uint64 `json:"exeUnreadable"`
 }
 
 // Stats returns a snapshot of the tracker's counters.
@@ -401,14 +412,15 @@ func (t *Tracker) Stats() Stats {
 	defer t.mu.RUnlock()
 
 	return Stats{
-		Entries:      len(t.cache),
-		MaxEntries:   t.maxEntries,
-		Lookups:      t.lookups,
-		Hits:         t.hits,
-		Misses:       t.misses,
-		PIDReuse:     t.pidReuse,
-		Evictions:    t.evictions,
-		Partial:      t.partial,
-		ProcfsErrors: t.procfsErrors,
+		Entries:       len(t.cache),
+		MaxEntries:    t.maxEntries,
+		Lookups:       t.lookups,
+		Hits:          t.hits,
+		Misses:        t.misses,
+		PIDReuse:      t.pidReuse,
+		Evictions:     t.evictions,
+		Partial:       t.partial,
+		ProcfsErrors:  t.procfsErrors,
+		ExeUnreadable: t.exeUnreadable,
 	}
 }

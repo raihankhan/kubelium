@@ -251,16 +251,16 @@ type ContainerIdentity struct {
 
 // KubernetesIdentity identifies the workload an event belongs to.
 type KubernetesIdentity struct {
-	PodUID        string            `json:"podUID,omitempty"`
-	PodName       string            `json:"podName,omitempty"`
-	Namespace     string            `json:"namespace,omitempty"`
-	NodeName      string            `json:"nodeName,omitempty"`
-	PodIP         string            `json:"podIP,omitempty"`
-	WorkloadKind  string            `json:"workloadKind,omitempty"`
-	WorkloadName  string            `json:"workloadName,omitempty"`
-	ServiceName   string            `json:"serviceName,omitempty"`
-	ServiceNS     string            `json:"serviceNamespace,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
+	PodUID       string            `json:"podUID,omitempty"`
+	PodName      string            `json:"podName,omitempty"`
+	Namespace    string            `json:"namespace,omitempty"`
+	NodeName     string            `json:"nodeName,omitempty"`
+	PodIP        string            `json:"podIP,omitempty"`
+	WorkloadKind string            `json:"workloadKind,omitempty"`
+	WorkloadName string            `json:"workloadName,omitempty"`
+	ServiceName  string            `json:"serviceName,omitempty"`
+	ServiceNS    string            `json:"serviceNamespace,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 // DNSObservation carries parsed DNS metadata.
@@ -269,9 +269,9 @@ type KubernetesIdentity struct {
 // kernel into a bounded buffer, parsed in userspace, and never emitted
 // (docs/IMPLEMENTATION_PLAN.md §2.6, PLAN.md §24).
 type DNSObservation struct {
-	QName  string `json:"qname,omitempty"`
-	QType  uint16 `json:"qtype,omitempty"`
-	RCode  uint16 `json:"rcode,omitempty"`
+	QName string `json:"qname,omitempty"`
+	QType uint16 `json:"qtype,omitempty"`
+	RCode uint16 `json:"rcode,omitempty"`
 	// RawLen is how many payload bytes were available, for diagnostics.
 	RawLen uint16 `json:"rawLen,omitempty"`
 }

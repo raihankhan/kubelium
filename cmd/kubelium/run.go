@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/raihankhan/kubelium/internal/agent"
+	"github.com/raihankhan/kubelium/internal/bpf"
+)
+
+// runCmd starts the sensor.
+var runCmd = &cobra.Command{
+	Use:   "run",
+	Short: "Run the node sensor",
+	Long: `Run loads the kernel programs, attaches them, and emits normalized
+JSON records until interrupted.
+
+The sensor is read-only: it never drops packets, modifies sockets, redirects
+traffic, or enforces policy.`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		log := newLogger(cfg.Logging.Level, cfg.Logging.Format)
+
+		// Capability probing happens BEFORE anything is loaded, so a degraded
+		// node is reported clearly instead of failing mid-attach.
+		caps := bpf.Probe(cfg.Paths.BTF)
+
+		if caps.Degraded() {
+			for _, reason := range caps.DegradedReasons {
+				log.Warn().Str("reason", reason).Msg("degraded capability")
+			}
+		}
+
+		// A node with no BTF cannot run any kernel program. Failing here with
+		// an explicit reason is correct: continuing would produce a sensor that
+		// reports healthy while observing nothing.
+		if !caps.BTFAvailable {
+			return fmt.Errorf("cannot start: BTF unavailable (%s)", caps.BTFReason)
+		}
+
+		a, err := agent.New(agent.Options{
+			Config:       cfg,
+			Logger:       log,
+			Capabilities: caps,
+			// Records go to stdout; logs go to stderr.
+			Out: os.Stdout,
+		})
+		if err != nil {
+			return fmt.Errorf("start sensor: %w", err)
+		}
+		defer func() { _ = a.Close() }()
+
+		ctx, cancel := signal.NotifyContext(context.Background(),
+			os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+
+		// The read-only API lets `kubelium status|capabilities|debug` query a
+		// running sensor without a second set of kernel programs.
+		api, err := agent.NewAPIServer(a, cfg.Paths.Socket, log)
+		if err != nil {
+			return fmt.Errorf("start status API: %w", err)
+		}
+		defer func() { _ = api.Close() }()
+
+		go func() {
+			if err := api.Serve(ctx); err != nil {
+				log.Error().Err(err).Msg("status API stopped")
+			}
+		}()
+
+		log.Info().Str("socket", cfg.Paths.Socket).Msg("status API listening")
+		log.Info().Msg("waiting for network activity")
+
+		if err := a.Run(ctx); err != nil {
+			return fmt.Errorf("sensor stopped: %w", err)
+		}
+
+		// Give the exporter a moment to flush before the process exits.
+		time.Sleep(50 * time.Millisecond)
+		log.Info().Msg("kubelium sensor stopped")
+
+		return nil
+	},
+}

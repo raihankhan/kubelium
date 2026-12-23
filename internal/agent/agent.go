@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/raihankhan/kubelium/internal/bpf"
+	"github.com/raihankhan/kubelium/internal/config"
+	"github.com/raihankhan/kubelium/internal/events"
+	"github.com/raihankhan/kubelium/internal/exporter"
+	"github.com/raihankhan/kubelium/internal/process"
+)
+
+// Agent owns the sensor's runtime: kernel programs, event reader, enrichment,
+// and export.
+type Agent struct {
+	cfg  config.Config
+	log  zerolog.Logger
+	caps bpf.Capabilities
+
+	loader  *bpf.Loader
+	reader  *Reader
+	tracker *process.Tracker
+	exp     *exporter.JSONL
+
+	// bootWall and bootMono anchor the kernel's monotonic clock to wall time,
+	// so exported timestamps are comparable across nodes.
+	bootWall time.Time
+	bootMono time.Duration
+
+	hostID   string
+	nodeName string
+	bootID   string
+
+	// seq numbers exported records monotonically, so a gap is detectable.
+	seq atomic.Uint64
+
+	// flowSeq generates opaque flow IDs that replace kernel socket cookies.
+	flowSeq atomic.Uint64
+
+	mu      sync.Mutex
+	started time.Time
+	stopped bool
+}
+
+// Options configures an Agent.
+type Options struct {
+	Config       config.Config
+	Logger       zerolog.Logger
+	Capabilities bpf.Capabilities
+	// Out is where JSONL records are written. Defaults to os.Stdout.
+	Out io.Writer
+	// ProcFS is injectable for tests.
+	ProcFS *process.ProcFS
+}
+
+// New builds an Agent without starting it.
+//
+// Loading the kernel programs happens here, so a capability failure is
+// reported before anything else runs.
+func New(opts Options) (*Agent, error) {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+
+	log := opts.Logger
+
+	loader, err := bpf.Load(bpf.LoadOptions{
+		Capabilities: opts.Capabilities,
+		EBPF:         opts.Config.EBPF,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load kernel programs: %w", err)
+	}
+
+	fs := opts.ProcFS
+	if fs == nil {
+		fs, err = process.NewProcFS(opts.Config.Paths.ProcFS)
+		if err != nil {
+			_ = loader.Close()
+			return nil, fmt.Errorf("open procfs at %s: %w", opts.Config.Paths.ProcFS, err)
+		}
+	}
+
+	tracker := process.NewTracker(fs, process.TrackerOptions{
+		MaxEntries: opts.Config.Flow.MaximumEntries,
+		TTL:        opts.Config.Flow.IdleTimeout.Duration(),
+	})
+
+	a := &Agent{
+		cfg:      opts.Config,
+		log:      log,
+		caps:     opts.Capabilities,
+		loader:   loader,
+		tracker:  tracker,
+		exp:      exporter.NewJSONL(opts.Out, log),
+		bootWall: time.Now(),
+		bootMono: monotonicNow(),
+		hostID:   opts.Config.Agent.HostID,
+		nodeName: opts.Config.Agent.NodeName,
+		bootID:   readBootID(),
+		started:  time.Now(),
+	}
+
+	reader, err := NewReader(loader, ReaderOptions{
+		Logger:  log,
+		Handler: a.handle,
+	})
+	if err != nil {
+		_ = loader.Close()
+		return nil, fmt.Errorf("open ring buffer: %w", err)
+	}
+	a.reader = reader
+
+	return a, nil
+}
+
+// Run starts collection and blocks until ctx is cancelled.
+func (a *Agent) Run(ctx context.Context) error {
+	a.log.Info().
+		Str("kernel", a.caps.KernelRelease).
+		Str("arch", a.caps.Architecture).
+		Bool("btf", a.caps.BTFAvailable).
+		Bool("ringBuffer", a.caps.RingBuffer).
+		Bool("degraded", a.caps.Degraded()).
+		Msg("kubelium sensor starting")
+
+	for _, att := range a.loader.Attachments() {
+		if att.Attached {
+			a.log.Info().Str("program", att.Name).Str("target", att.Target).
+				Str("mode", string(att.Mode)).Msg("attached")
+		} else {
+			// A program that did not attach is always reported: a sensor must
+			// never report itself healthy while silently missing a feature.
+			a.log.Warn().Str("program", att.Name).Str("target", att.Target).
+				Str("reason", att.Error).Msg("not attached")
+		}
+	}
+
+	for _, reason := range a.caps.DegradedReasons {
+		a.log.Warn().Str("reason", reason).Msg("degraded capability")
+	}
+
+	// Periodic flush so a long-running sensor does not sit on buffered records.
+	flushTick := time.NewTicker(time.Second)
+	defer flushTick.Stop()
+
+	// Periodic counter reporting so loss is visible without polling the API.
+	reportTick := time.NewTicker(30 * time.Second)
+	defer reportTick.Stop()
+
+	runErr := make(chan error, 1)
+
+	go func() {
+		runErr <- a.reader.Run(ctx)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return a.shutdown()
+
+		case err := <-runErr:
+			if err != nil {
+				return fmt.Errorf("event reader stopped: %w", err)
+			}
+			return a.shutdown()
+
+		case <-flushTick.C:
+			if err := a.exp.Flush(); err != nil {
+				a.log.Warn().Err(err).Msg("export flush failed")
+			}
+
+		case <-reportTick.C:
+			a.reportCounters()
+		}
+	}
+}
+
+// handle enriches and exports one kernel event.
+//
+// It runs on the reader goroutine and must not block: a slow enrichment path
+// would back up the ring buffer and cause the kernel to drop events.
+func (a *Agent) handle(e *events.KernelEvent) {
+	// Process lifecycle events feed the tracker. They are not exported as
+	// flows, but an exec is worth emitting because it is an identity refresh.
+	switch e.Type {
+	case events.EventProcExec, events.EventProcFork, events.EventProcExit:
+		a.tracker.Observe(e)
+		if e.Type != events.EventProcExec {
+			return
+		}
+	}
+
+	rec := a.buildRecord(e)
+
+	if err := a.exp.Write(rec); err != nil {
+		a.log.Warn().Err(err).Msg("export failed")
+	}
+}
+
+// buildRecord converts a kernel event into an exportable record.
+func (a *Agent) buildRecord(e *events.KernelEvent) exporter.Record {
+	ts := e.MonotonicTime(a.bootWall, a.bootMono)
+
+	rec := exporter.Record{
+		EventID:     a.nextEventID(),
+		EventType:   e.Type.String(),
+		Timestamp:   exporter.FormatTimestamp(ts),
+		MonotonicNS: e.KtimeNS,
+		HostID:      a.hostID,
+		NodeName:    a.nodeName,
+		BootID:      a.bootID,
+		Protocol:    exporter.ProtocolName(e.Tuple.Protocol),
+		Family:      exporter.FamilyName(e.Tuple.Family),
+	}
+
+	// Endpoints are only reported when the kernel actually populated them.
+	// At connect time the source is unknown, so emitting ":0" would be
+	// misleading (docs/IMPLEMENTATION_PLAN.md §2.3).
+	if e.Flags&events.FlagHasSrc != 0 {
+		rec.Source = e.Tuple.Source.String()
+	}
+	if e.Flags&events.FlagHasDest != 0 {
+		rec.Destination = e.Tuple.Dest.String()
+	}
+
+	if e.Tuple.Protocol == 6 {
+		rec.Direction = "outbound"
+		if e.Type == events.EventTCPAccept {
+			rec.Direction = "inbound"
+		}
+	}
+
+	if e.Type == events.EventTCPState {
+		rec.State = e.NewState.String()
+		rec.PrevState = e.OldState.String()
+	}
+
+	// Identity resolution. A failure to resolve yields an explicit
+	// "unresolved" status, never a fabricated identity (PLAN.md §3.4).
+	ident := events.ProcessIdentity{
+		PID:           e.PID,
+		TGID:          e.TGID,
+		PPID:          e.PPID,
+		UID:           e.UID,
+		GID:           e.GID,
+		StartBoottime: e.StartBoot,
+		Comm:          e.Comm,
+		NetnsInum:     e.NetnsInum,
+	}
+
+	status := events.IdentityUnresolved
+	method := "kernel"
+
+	if e.StartBoot != 0 {
+		resolved, err := a.tracker.Resolve(e.PID, e.StartBoot)
+		switch {
+		case err == nil:
+			ident = *resolved
+			status = events.IdentityResolved
+			method = "kernel+procfs"
+		case errors.Is(err, process.ErrProcessGone):
+			// The process exited before resolution: partial, not a failure.
+			status = events.IdentityPartial
+			method = "kernel"
+		case errors.Is(err, process.ErrStartTimeMismatch):
+			// PID reuse detected: the kernel-reported start time no longer
+			// matches procfs, so the PID now belongs to a different process.
+			// Reporting the kernel fields alone is safer than trusting a
+			// lookup that could describe the wrong process.
+			status = events.IdentityUnresolved
+			method = "pid-reuse-detected"
+		default:
+			status = events.IdentityPartial
+			method = "kernel"
+		}
+
+		// A resolved process whose exe symlink could not be read is PARTIAL,
+		// not fully resolved: reading /proc/<pid>/exe for another user's
+		// process requires CAP_SYS_PTRACE, which the sensor deliberately does
+		// not request. comm and cgroupPath are still present and useful.
+		if status == events.IdentityResolved && ident.ExePath == "" {
+			status = events.IdentityPartial
+			method = "kernel+procfs(no-exe)"
+		}
+	}
+
+	rec.Process = ident
+	rec.IdentityStatus = string(status)
+	rec.ResolutionMethod = method
+
+	return rec
+}
+
+// nextEventID returns a monotonic, per-process event identifier.
+func (a *Agent) nextEventID() string {
+	n := a.seq.Add(1)
+	return fmt.Sprintf("%s-%d", a.bootID, n)
+}
+
+// reportCounters logs the loss and throughput counters.
+func (a *Agent) reportCounters() {
+	rs := a.reader.Stats()
+
+	a.log.Info().
+		Uint64("recordsRead", rs.RecordsRead).
+		Uint64("recordsLost", rs.RecordsLost).
+		Uint64("decodeFailures", rs.DecodeFailures).
+		Uint64("unknownTypes", rs.UnknownTypes).
+		Msg("event reader counters")
+
+	if kc, err := a.loader.Counters(); err == nil {
+		a.log.Info().
+			Uint64("eventsSubmitted", kc[bpf.CounterEventsSubmitted.Name()]).
+			Uint64("ringbufReserveFailures", kc[bpf.CounterRingbufReserveFail.Name()]).
+			Uint64("mapUpdateFailures", kc[bpf.CounterMapUpdateFail.Name()]).
+			Msg("kernel counters")
+	}
+}
+
+// Status is a snapshot of the sensor's runtime state.
+type Status struct {
+	Started      time.Time         `json:"started"`
+	Uptime       string            `json:"uptime"`
+	HostID       string            `json:"hostId,omitempty"`
+	NodeName     string            `json:"nodeName,omitempty"`
+	BootID       string            `json:"bootId,omitempty"`
+	Capabilities bpf.Capabilities  `json:"capabilities"`
+	Attachments  []bpf.Attachment  `json:"attachments"`
+	Maps         []bpf.MapInfo     `json:"maps"`
+	Reader       Stats             `json:"reader"`
+	Process      process.Stats     `json:"processCache"`
+	Export       exporter.Stats    `json:"export"`
+	Kernel       map[string]uint64 `json:"kernelCounters,omitempty"`
+}
+
+// Status returns a snapshot of the sensor's runtime state.
+func (a *Agent) Status() Status {
+	a.mu.Lock()
+	started := a.started
+	a.mu.Unlock()
+
+	st := Status{
+		Started:      started,
+		Uptime:       time.Since(started).Round(time.Second).String(),
+		HostID:       a.hostID,
+		NodeName:     a.nodeName,
+		BootID:       a.bootID,
+		Capabilities: a.caps,
+		Attachments:  a.loader.Attachments(),
+		Maps:         a.loader.MapInfos(),
+		Process:      a.tracker.Stats(),
+		Export:       a.exp.Stats(),
+	}
+
+	if a.reader != nil {
+		st.Reader = a.reader.Stats()
+	}
+
+	if kc, err := a.loader.Counters(); err == nil {
+		st.Kernel = kc
+	}
+
+	return st
+}
+
+// shutdown releases every resource exactly once.
+func (a *Agent) shutdown() error {
+	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return nil
+	}
+	a.stopped = true
+	a.mu.Unlock()
+
+	var errs []error
+
+	if a.reader != nil {
+		if err := a.reader.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if err := a.exp.Close(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := a.loader.Close(); err != nil {
+		errs = append(errs, err)
+	}
+
+	return errors.Join(errs...)
+}
+
+// Close releases the agent's resources without running it.
+func (a *Agent) Close() error { return a.shutdown() }

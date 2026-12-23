@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/features"
 )
@@ -34,7 +33,7 @@ type Capabilities struct {
 	BTFReason    string `json:"btfReason,omitempty"`
 
 	// Program-type support.
-	Tracing       bool   `json:"tracing"`       // fentry / fexit / tp_btf
+	Tracing       bool   `json:"tracing"` // fentry / fexit / tp_btf
 	TracingReason string `json:"tracingReason,omitempty"`
 	RawTracepoint bool   `json:"rawTracepoint"`
 	RingBuffer    bool   `json:"ringBuffer"`
@@ -43,10 +42,10 @@ type Capabilities struct {
 	// Helper availability, probed per program type where it matters.
 	// bpf_get_socket_cookie is NOT available in every program type, so this is
 	// probed for each one rather than assumed (PLAN.md §6.4).
-	SocketCookieTracing  bool   `json:"socketCookieTracing"`
-	SocketCookieReason   string `json:"socketCookieReason,omitempty"`
-	CgroupIDTracing      bool   `json:"cgroupIDTracing"`
-	RingbufReserveTracing bool  `json:"ringbufReserveTracing"`
+	SocketCookieTracing   bool   `json:"socketCookieTracing"`
+	SocketCookieReason    string `json:"socketCookieReason,omitempty"`
+	CgroupIDTracing       bool   `json:"cgroupIDTracing"`
+	RingbufReserveTracing bool   `json:"ringbufReserveTracing"`
 
 	// Feature-level verdicts, derived from the probes above.
 	TCPConnect       bool `json:"tcpConnect"`
@@ -127,33 +126,44 @@ func Probe(btfPath string) Capabilities {
 		c.BoundedLoops = true
 	}
 
-	// --- helpers, probed for the program type that will use them ---
+	// --- helpers, probed by loading the real programs ---
 	//
-	// bpf_get_socket_cookie is the primary correlation key and is NOT available
-	// in every program type: a plain perf-event tracepoint cannot call it at
-	// all. It is probed for Tracing specifically because that is where the
-	// sensor uses it.
-	if c.Tracing {
-		if err := features.HaveProgramHelper(ebpf.Tracing, asm.FnGetSocketCookie); err != nil {
-			c.SocketCookieReason = err.Error()
+	// A synthetic probe is NOT reliable for tracing programs. features.
+	// HaveProgramHelper has no table for ebpf.Tracing (it returns
+	// "no feature probe for Tracing/FnGetSocketCookie"), and hand-rolling a
+	// minimal program produces FALSE NEGATIVES: a bare
+	// `call bpf_get_socket_cookie` with no arguments is rejected with
+	// "R1 type=ctx expected=sock_common", because the helper requires a real
+	// sock pointer. The same happens for bpf_ringbuf_reserve, which wants a map
+	// pointer. A probe that reports these as unavailable would refuse to start
+	// on every supported kernel.
+	//
+	// The conclusive test is therefore to load the actual compiled program,
+	// which supplies the arguments each helper needs. That result is cached and
+	// reused by the loader, so the probe costs one extra load, not two.
+	if c.BTFAvailable && c.Tracing && c.RingBuffer {
+		helpers, err := probeProgramHelpers()
+		if err != nil {
 			c.DegradedReasons = append(c.DegradedReasons,
-				"bpf_get_socket_cookie unavailable in tracing programs: "+err.Error())
+				"could not probe helper availability: "+err.Error())
 		} else {
-			c.SocketCookieTracing = true
-		}
+			c.SocketCookieTracing = helpers.socketCookie
+			c.CgroupIDTracing = helpers.cgroupID
+			c.RingbufReserveTracing = helpers.ringbufReserve
 
-		if err := features.HaveProgramHelper(ebpf.Tracing, asm.FnGetCurrentCgroupId); err != nil {
-			c.DegradedReasons = append(c.DegradedReasons,
-				"bpf_get_current_cgroup_id unavailable in tracing programs: "+err.Error())
-		} else {
-			c.CgroupIDTracing = true
-		}
-
-		if err := features.HaveProgramHelper(ebpf.Tracing, asm.FnRingbufReserve); err != nil {
-			c.DegradedReasons = append(c.DegradedReasons,
-				"bpf_ringbuf_reserve unavailable in tracing programs: "+err.Error())
-		} else {
-			c.RingbufReserveTracing = true
+			if !helpers.socketCookie {
+				c.SocketCookieReason = helpers.socketCookieErr
+				c.DegradedReasons = append(c.DegradedReasons,
+					"bpf_get_socket_cookie unavailable in tracing programs: "+helpers.socketCookieErr)
+			}
+			if !helpers.cgroupID {
+				c.DegradedReasons = append(c.DegradedReasons,
+					"bpf_get_current_cgroup_id unavailable: "+helpers.cgroupIDErr)
+			}
+			if !helpers.ringbufReserve {
+				c.DegradedReasons = append(c.DegradedReasons,
+					"bpf_ringbuf_reserve unavailable: "+helpers.ringbufReserveErr)
+			}
 		}
 	}
 
