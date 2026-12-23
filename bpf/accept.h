@@ -33,6 +33,14 @@
 #include "helpers.h"
 
 /*
+ * Declared as an INCOMPLETE type so the file compiles on kernels that do not
+ * define it. vmlinux.h defines it fully on 6.12+; on older kernels this
+ * declaration is all that exists, and the KUBELIUM_HAVE_PROTO_ACCEPT_ARG probe
+ * below compiles the fexit program out.
+ */
+struct proto_accept_arg;
+
+/*
  * Build and emit an accept observation for an accepted socket.
  *
  * `sk` is the ACCEPTED socket (the child), not the listening socket.
@@ -177,6 +185,27 @@ static __always_inline void emit_accept(struct sock *sk, __s32 retval)
  * Because arg->err is not a reliable result code, it is NOT exported as the
  * event's retval: a wrong value would misrepresent every accept.
  */
+/*
+ * The fexit program is compiled only when the target kernel's BTF defines
+ * struct proto_accept_arg (6.12+).
+ *
+ * On an older kernel the type does not exist, so the BPF_PROG argument list
+ * cannot be written and the whole object fails to COMPILE (not merely fail to
+ * load). The build therefore detects the type in the per-architecture
+ * vmlinux.h and passes -DKUBELIUM_HAVE_PROTO_ACCEPT_ARG=0/1; see the Makefile.
+ *
+ * A preprocessor guard cannot use __builtin_preserve_type_info, which is a
+ * clang builtin valid only in expressions, not in #if.
+ *
+ * The loader excludes this program on an older kernel as well (see
+ * internal/bpf/loader.go), so the compiled-out body is never needed there.
+ */
+#ifndef KUBELIUM_HAVE_PROTO_ACCEPT_ARG
+#error "KUBELIUM_HAVE_PROTO_ACCEPT_ARG must be set by the build"
+#endif
+
+#if KUBELIUM_HAVE_PROTO_ACCEPT_ARG
+
 SEC("fexit/inet_csk_accept")
 int BPF_PROG(kubelium_flw_accept, struct sock *sk, struct proto_accept_arg *arg,
 	     struct sock *ret)
@@ -190,6 +219,8 @@ int BPF_PROG(kubelium_flw_accept, struct sock *sk, struct proto_accept_arg *arg,
 	emit_accept(ret, 0);
 	return 0;
 }
+
+#endif /* KUBELIUM_HAVE_PROTO_ACCEPT_ARG */
 
 /*
  * NO FALLBACK PROGRAM IS SHIPPED, and this is deliberate.

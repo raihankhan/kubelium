@@ -37,10 +37,13 @@ go.work.sum
 /bin/
 /dist/
 
-# BPF build intermediates. The bpf2go-generated .go files under
-# internal/bpf/gen ARE committed (they embed the compiled CO-RE objects).
-*.o
+# BPF build intermediates.
+#
+# EVERYTHING under internal/bpf/gen is committed, INCLUDING the .o files: the
+# generated .go files embed them with go:embed, so deleting them breaks the
+# build. Only stray .o files elsewhere are ignored.
 *.bpf.o
+/*.o
 
 # Local macOS artifacts
 .DS_Store

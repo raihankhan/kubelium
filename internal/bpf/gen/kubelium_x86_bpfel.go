@@ -76,7 +76,6 @@ const (
 	kubeliumMapAgentCounters           = "agent_counters"
 	kubeliumMapEvents                  = "events"
 	kubeliumMapProcessState            = "process_state"
-	kubeliumProgKubeliumFlwAccept      = "kubelium_flw_accept"
 	kubeliumProgKubeliumFlwConnectV4   = "kubelium_flw_connect_v4"
 	kubeliumProgKubeliumFlwConnectV6   = "kubelium_flw_connect_v6"
 	kubeliumProgKubeliumFlwProcessExec = "kubelium_flw_process_exec"
@@ -127,7 +126,6 @@ type kubeliumSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kubeliumProgramSpecs struct {
-	KubeliumFlwAccept      *ebpf.ProgramSpec `ebpf:"kubelium_flw_accept"`
 	KubeliumFlwConnectV4   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v4"`
 	KubeliumFlwConnectV6   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v6"`
 	KubeliumFlwProcessExec *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exec"`
@@ -200,7 +198,6 @@ type kubeliumVariables struct {
 //
 // It can be passed to loadKubeliumObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kubeliumPrograms struct {
-	KubeliumFlwAccept      *ebpf.Program `ebpf:"kubelium_flw_accept"`
 	KubeliumFlwConnectV4   *ebpf.Program `ebpf:"kubelium_flw_connect_v4"`
 	KubeliumFlwConnectV6   *ebpf.Program `ebpf:"kubelium_flw_connect_v6"`
 	KubeliumFlwProcessExec *ebpf.Program `ebpf:"kubelium_flw_process_exec"`
@@ -211,7 +208,6 @@ type kubeliumPrograms struct {
 
 func (p *kubeliumPrograms) Close() error {
 	return _KubeliumClose(
-		p.KubeliumFlwAccept,
 		p.KubeliumFlwConnectV4,
 		p.KubeliumFlwConnectV6,
 		p.KubeliumFlwProcessExec,

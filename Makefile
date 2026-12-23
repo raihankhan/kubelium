@@ -41,7 +41,16 @@ GEN_DIR := internal/bpf/gen
 # bpf2go runs with its working directory set to $(GEN_DIR), so include paths
 # MUST be absolute inside the container. A relative -I would resolve against the
 # gen directory and fail with "vmlinux.h file not found".
-BPF_CFLAGS := -O2 -g -I/repo/$(BPF_DIR) -I/repo/$(BPF_DIR)/headers
+#
+# vmlinux.h is ARCHITECTURE-SPECIFIC: it is generated from a real kernel's BTF,
+# so an arm64-derived header cannot build for amd64 ("no member named 'ax' in
+# 'struct pt_regs'"). Per-architecture headers live in bpf/headers/, and the
+# Makefile picks the one matching the target architecture.
+BPF_HEADERS_DIR := /repo/$(BPF_DIR)/headers
+
+# vmlinux.h is selected by a per-architecture symlink-free copy: the build copies
+# the correct header to vmlinux.h inside the container before compiling.
+BPF_CFLAGS := -O2 -g -I/repo/$(BPF_DIR) -I$(BPF_HEADERS_DIR)
 
 .PHONY: help
 help: ## Show this help
@@ -57,21 +66,11 @@ bpf-image: ## Build the pinned BPF toolchain image
 		-t $(BPF_IMAGE) -f build/Dockerfile.bpf build/
 
 .PHONY: generate
-generate: ## Regenerate the bpf2go loader from the BPF sources
+generate: ## Regenerate the bpf2go loader from the BPF sources (arm64 + amd64)
 	@command -v docker >/dev/null || { echo "docker required" >&2; exit 1; }
 	@echo "==> generating BPF loaders (arm64 + amd64)"
 	@docker run --rm --platform $(BPF_IMAGE_PLATFORM) \
-		-v "$(CURDIR):/repo" -w /repo $(BPF_IMAGE) sh -c '\
-			set -e; \
-			export PATH=/usr/local/go/bin:/root/go/bin:$$PATH; \
-			mkdir -p $(GEN_DIR); \
-			cd $(GEN_DIR); \
-			export GOPACKAGE=gen GOFILE=gen.go; \
-			bpf2go -target arm64,amd64 -go-package gen -output-stem kubelium \
-				-cflags "$(BPF_CFLAGS)" \
-				kubelium /repo/$(BPF_DIR)/kubelium.bpf.c'
-	@echo "==> generated:"
-	@ls -1 $(GEN_DIR)
+		-v "$(CURDIR):/repo" -w /repo $(BPF_IMAGE) sh /repo/build/gen-bpf.sh
 
 # --- Go ----------------------------------------------------------------------
 

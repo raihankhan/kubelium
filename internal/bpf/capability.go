@@ -177,7 +177,15 @@ func Probe(btfPath string) Capabilities {
 	c.TCPConnect = base && c.SocketCookieTracing
 	c.TCPState = base && c.SocketCookieTracing
 	c.ProcessLifecycle = base
-	c.TCPAccept = base && c.SocketCookieTracing
+
+	// TCP accept additionally requires the 6.12+ inet_csk_accept signature.
+	//
+	// On an older kernel no accept program can be compiled or loaded, so
+	// reporting it as available would make the sensor claim health while
+	// silently missing every inbound connection. The reason is recorded so the
+	// gap is explicit rather than hidden (PLAN.md §27.11).
+	c.TCPAccept = base && c.SocketCookieTracing && c.AcceptProtoArg
+
 	c.UDP = base && c.SocketCookieTracing
 	c.DNS = base
 
@@ -185,7 +193,13 @@ func Probe(btfPath string) Capabilities {
 		c.DegradedReasons = append(c.DegradedReasons, "tcp.connect unavailable")
 	}
 	if !c.TCPAccept {
-		c.DegradedReasons = append(c.DegradedReasons, "tcp.accept unavailable")
+		if c.BTFAvailable && !c.AcceptProtoArg {
+			c.DegradedReasons = append(c.DegradedReasons,
+				"tcp.accept unavailable: kernel lacks struct proto_accept_arg "+
+					"(inet_csk_accept uses the pre-6.12 signature; no accept program is shipped)")
+		} else {
+			c.DegradedReasons = append(c.DegradedReasons, "tcp.accept unavailable")
+		}
 	}
 	if !c.TCPState {
 		c.DegradedReasons = append(c.DegradedReasons, "tcp.lifecycle unavailable")
