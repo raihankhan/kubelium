@@ -28,7 +28,40 @@ jobs:
     name: go
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
 
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
@@ -105,7 +138,42 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        # The job default is ui/, which does not exist until this step has run.
+        working-directory: .
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
 
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
@@ -164,7 +232,40 @@ jobs:
           - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true }
           - { name: ui, dockerfile: build/Dockerfile.ui, go: false }
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
 
       - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
