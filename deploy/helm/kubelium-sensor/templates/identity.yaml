@@ -1,0 +1,175 @@
+{{- if .Values.identity.enabled }}
+{{- /*
+  The identity service is the ONLY component with a ClusterRole.
+
+  It watches the whole cluster from ONE Deployment, which is the arrangement
+  PLAN.md §10.1 permits: the constraint was "one cluster-wide watch per node",
+  and this is one watch in total.
+
+  The `nodes` rule is deliberately absent. Nothing calls Nodes(); a Service
+  account that can list every Node is a credential with no use in this design,
+  and the least-privilege answer is to not grant it.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+# The one component that genuinely needs the token: it watches the API server.
+automountServiceAccountToken: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    # Recreate: two identities briefly running would each serve a different
+    # view of the cluster, and a consumer that fetched from both would see
+    # pods appear and vanish.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 8 }}
+      {{- with .Values.identity.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: identity
+          image: {{ include "kubelium.componentImage" (dict "root" . "spec" .Values.identity.image) | quote }}
+          imagePullPolicy: {{ .Values.identity.image.pullPolicy }}
+          args:
+            - --listen=:{{ .Values.identity.service.port }}
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            - --log-level={{ .Values.identity.logLevel }}
+            - --log-format={{ .Values.identity.logFormat }}
+            - --max-pods={{ .Values.identity.maxPods }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (int .Values.identity.memoryLimitMB) | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.identity.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          readinessProbe:
+            # /readyz on the HEALTH server is a static 200, so it cannot express
+            # "identity has synced". The application exposes its own readiness
+            # on the API port, which is what must gate the Service: a consumer
+            # that reached identity before its initial LIST completed would
+            # receive an empty cache and conclude every pod is unattributable.
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            # Liveness on the HEALTH port, not the API port.
+            #
+            # If identity's watch stalls, the API's readiness returns 503
+            # forever. Pointing liveness at the same endpoint would restart the
+            # Pod in a loop, and a restart does not fix a stalled informer --
+            # it only destroys the cache and makes the outage longer.
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.identity.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      {{- with .Values.identity.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.identity.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.identity.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+spec:
+  type: {{ .Values.identity.service.type }}
+  selector:
+    {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.identity.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

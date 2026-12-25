@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publishes container images on a tag.
+#
+# Every image is built multi-arch, pinned by digest, signed with cosign, and
+# accompanied by an SBOM and SLSA provenance. A tag is mutable; a digest is not,
+# so the digest is what the chart should reference in production.
+
+name: images
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+  # Required for keyless cosign signing via OIDC.
+  id-token: write
+  # Attaching the SBOM and provenance attestations.
+  packages: write
+
+env:
+  GO_VERSION: "1.26.12"
+  NODE_VERSION: "22.21.1"
+  REGISTRY: ghcr.io
+  IMAGE_NAMESPACE: ${{ github.repository_owner }}
+
+jobs:
+  build:
+    name: build ${{ matrix.component.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - { name: sensor, dockerfile: build/Dockerfile, go: true }
+          - { name: trace-ingest, dockerfile: build/Dockerfile.trace-ingest, go: true }
+          - { name: identity, dockerfile: build/Dockerfile.identity, go: true }
+          - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true }
+          - { name: ui, dockerfile: build/Dockerfile.ui, go: false }
+    steps:
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
+
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: derive version
+        id: meta
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b9b233a880e428804 # v5.7.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+
+      - name: build and push
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.component.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Provenance and SBOM are attached as attestations by buildx itself,
+          # which is what makes them verifiable against the digest rather than
+          # being a separate file that can drift from the image.
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            NODE_VERSION=${{ env.NODE_VERSION }}
+
+      - name: scan
+        # Scans the pushed multi-arch manifest, so the result covers both
+        # architectures rather than only the one the runner can execute.
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          # See ci.yml: the action's default version 404s and would skip the scan.
+          version: v0.70.0
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}@${{ steps.build.outputs.digest }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
+      - name: sign
+        # Keyless: the signature is bound to this workflow's OIDC identity, so
+        # verification proves the image came from this repository's release
+        # pipeline rather than from whoever holds a key.
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: cosign sign
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: report digest
+        # Written from the build job itself rather than passed through a job
+        # output. A matrix-derived output name still carries the component's
+        # hyphen ("digest_trace-ingest"), and a property with a hyphen is parsed
+        # as subtraction -- so the value would arrive empty with nothing to
+        # explain it.
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}
+        run: |
+          {
+            echo "### ${{ matrix.component.name }}"
+            echo
+            echo '```'
+            echo "${IMAGE}@${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: verify signatures
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: verify every image
+        # A signing step that is never verified proves nothing. This confirms
+        # the signature resolves to this workflow's identity.
+        env:
+          REGISTRY: ghcr.io
+          IMAGE_NAMESPACE: ${{ github.repository_owner }}
+        run: |
+          for c in sensor trace-ingest identity graph-api ui; do
+            echo "==> verifying $c"
+            cosign verify \
+              --certificate-identity-regexp="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/images.yml@.*" \
+              --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+              "${REGISTRY}/${IMAGE_NAMESPACE}/${c}:${GITHUB_REF_NAME}" || {
+                echo "::error::signature verification failed for $c"
+                exit 1
+              }
+          done

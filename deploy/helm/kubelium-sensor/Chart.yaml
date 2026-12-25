@@ -1,0 +1,32 @@
+apiVersion: v2
+name: kubelium-sensor
+description: |
+  KUBELIUM: a network topology pipeline measured at the kernel.
+
+  A privileged eBPF node sensor observes process-attributed network activity and
+  pushes it to trace-ingest, which aggregates it into topology edges. The
+  identity service resolves pods, services and endpoints from one cluster-wide
+  watch, graph-api serves the result over GraphQL, and a web UI renders it live.
+
+  The sensor is observation-only: it never drops packets, modifies sockets,
+  redirects traffic, or enforces policy.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.31.0-0"
+home: https://github.com/raihankhan/kubelium
+sources:
+  - https://github.com/raihankhan/kubelium
+maintainers:
+  - name: kubelium
+keywords:
+  - ebpf
+  - network
+  - observability
+  - security
+  - daemonset
+annotations:
+  # The sensor reads kernel state, so it must not be treated as a normal
+  # stateless workload.
+  kubelium.io/requires-btf: "true"
+  kubelium.io/observation-only: "true"

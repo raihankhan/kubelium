@@ -1,0 +1,1406 @@
+/*
+ * KUBELIUM topology surface.
+ *
+ * Palette is defined in OKLCH and expressed as SEMANTIC ROLES, never as raw
+ * swatches at the point of use. Colour is never the sole carrier of meaning:
+ * every node kind also carries a glyph, and every edge classification also
+ * carries a dash pattern. A security finding that depends on hue alone is
+ * unreadable to a colour-blind engineer.
+ */
+
+:root {
+  /* Light is the primary theme. A network topology is mostly read in a lit
+     room alongside other dashboards, and a near-black canvas made the thin
+     edge strokes the hardest thing on screen to see. */
+  color-scheme: light;
+
+  /* Surfaces. Elevation is explicit: each step is a distinct value, not an
+     alpha overlay, so contrast is guaranteed rather than hoped for. */
+  --bg-canvas: oklch(0.985 0.002 264);
+  --bg-raised: oklch(1 0 0);
+  --bg-overlay: oklch(0.965 0.004 264);
+  --bg-sunken: oklch(0.945 0.006 264);
+
+  --border-subtle: oklch(0.895 0.008 264);
+  --border-strong: oklch(0.800 0.012 264);
+
+  /* Text. Body and muted both clear 4.5:1 on the canvas, because the muted role
+     carries real information (counts, timestamps), not decoration. */
+  --text-primary: oklch(0.215 0.020 264);
+  --text-secondary: oklch(0.400 0.022 264);
+  --text-muted: oklch(0.485 0.020 264);
+
+  /* The one accent. Used for SELECTION and wayfinding, not decoration:
+     rarity is what gives it force. */
+  --accent: oklch(0.520 0.185 258);
+  --accent-dim: oklch(0.700 0.110 258);
+
+  /* Egress is the finding, so it gets the strongest signal in the system and
+     is always paired with a dash pattern and a thicker stroke. */
+  --egress: oklch(0.580 0.215 32);
+  --egress-dim: oklch(0.780 0.120 32);
+
+  /* Degradation. Amber, never red: a degraded view is incomplete, not wrong,
+     and red would imply an error the operator must fix. */
+  --warn: oklch(0.620 0.165 70);
+  --warn-dim: oklch(0.850 0.100 70);
+
+  /* Failed connections. Distinct from egress: egress is a normal, expected
+     thing to hunt; a failure is something to investigate. */
+  --danger: oklch(0.540 0.225 18);
+
+  /*
+   * Node kinds.
+   *
+   * Hues are spread around the wheel rather than clustered in one cool family,
+   * because at namespace level most nodes are namespaces and the eye has to
+   * tell them apart at a glance. Each kind still carries a glyph, so kind
+   * survives greyscale.
+   */
+  --kind-namespace: oklch(0.540 0.180 258);
+  --kind-workload: oklch(0.545 0.165 300);
+  --kind-pod: oklch(0.560 0.150 200);
+  --kind-service: oklch(0.560 0.145 165);
+  --kind-host: oklch(0.520 0.130 285);
+  --kind-external: oklch(0.580 0.215 32);
+  --kind-unknown: oklch(0.560 0.030 264);
+
+  /*
+   * LAN peer: deliberately between the neutral unknown grey and the alarm red of
+   * an external peer.
+   *
+   * The three form a ladder of how much attention a node deserves. An unknown
+   * node is nearly achromatic because it is a gap, not a finding. An external
+   * peer is saturated red because egress is what the graph exists to surface. A
+   * LAN peer is a muted amber: a real machine on your network, worth noticing,
+   * but not the same class of event as an internet endpoint — and drawing it in
+   * the external red would cry wolf at every node-pool peer.
+   */
+  --kind-lan-peer: oklch(0.600 0.120 75);
+
+  /*
+   * Cloud metadata: the most saturated colour in the palette, deliberately.
+   *
+   * The palette elsewhere steps down in chroma as a node becomes less of a
+   * finding — an unknown node is nearly achromatic because it is a gap, not an
+   * event. IMDS inverts that: it is the one kind where the whole point is that a
+   * reader notices it. A pod reaching the metadata service can often read the
+   * node's IAM role, so this must not be a shade an operator's eye skips.
+   *
+   * Magenta rather than a darker red because the external red already means
+   * "egress", and these are different findings: one is traffic leaving the
+   * cluster, the other is credentials being readable from inside it.
+   */
+  --kind-imds: oklch(0.550 0.270 340);
+
+  --focus-ring: oklch(0.520 0.185 258);
+
+  /* Arrowhead on a quiet edge. Dimmer than the stroke it terminates, so an
+     arrow reads as a direction marker rather than as a second line. */
+  --edge-arrow: oklch(0.680 0.014 264);
+
+  /*
+   * Motion is a separate role from selection.
+   *
+   * The accent is spent on the ONE thing the operator selected, and a graph
+   * where every live edge is also accent-coloured has no accent left. Live
+   * traffic is therefore a teal of its own: distinct from the accent (blue),
+   * from egress (orange) and from the danger hue, so the three readings a
+   * reader has to make -- "what did I pick", "what is moving", "what is
+   * leaving" -- never collide on one colour.
+   */
+  --flow: oklch(0.560 0.130 178);
+
+  /* Minimap viewport mask. On a light canvas this must DARKEN the area outside
+     the viewport, otherwise the mask is invisible and the minimap reads as a
+     flat block of colour. */
+  --minimap-mask: oklch(0.215 0.020 264 / 0.14);
+
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Motion. One easing, three durations. Anything longer reads as lag in a
+     live view. */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --dur-slow: 320ms;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Respect the system preference. A live graph that animates regardless is an
+   accessibility failure, and the animation here is decorative reinforcement of
+   data already available as numbers. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Shell ────────────────────────────────────────────────────────────── */
+
+/*
+ * A flex column rather than a 2-row grid.
+ *
+ * The shell has a VARIABLE number of children: the degradation banner only
+ * exists when the view is incomplete. In a grid with `grid-template-rows:
+ * auto 1fr`, a third child lands in an implicit `auto` row and the canvas is
+ * pushed into the next one -- which measured 0px high, so the graph rendered
+ * into a box with no height and nothing was visible. Flex with `flex: 1` on the
+ * canvas gives the same result for 2 children and stays correct for 3.
+ */
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.shell > * {
+  flex: 0 0 auto;
+}
+
+.masthead {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.masthead__brand {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.masthead__claim {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.masthead__spacer {
+  flex: 1;
+}
+
+.masthead__group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── Controls ─────────────────────────────────────────────────────────── */
+
+.segmented {
+  display: inline-flex;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 2px;
+}
+
+.segmented__btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: calc(var(--radius-md) - 2px);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.segmented__btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-raised);
+}
+
+.segmented__btn[aria-pressed="true"] {
+  background: var(--bg-overlay);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.select {
+  appearance: none;
+  background: var(--bg-sunken);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 28px 6px 10px;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 14px) 55%, calc(100% - 9px) 55%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.search {
+  background: var(--bg-sunken);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  width: 200px;
+}
+
+.search::placeholder {
+  color: var(--text-muted);
+}
+
+/* ── Degradation banner ───────────────────────────────────────────────── */
+
+/* Principle 3: incompleteness is stated, never implied. */
+.degraded {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 16px;
+  background: color-mix(in oklch, var(--warn) 12%, var(--bg-canvas));
+  border-bottom: 1px solid color-mix(in oklch, var(--warn) 32%, transparent);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.degraded__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.degraded__code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--warn);
+  white-space: nowrap;
+}
+
+.degraded__detail {
+  color: var(--text-secondary);
+}
+
+/* ── Canvas ───────────────────────────────────────────────────────────── */
+
+.canvas {
+  position: relative;
+  /* Takes whatever height the masthead and banner leave. `min-height: 0` lets
+     it shrink below its content, which is what a flex child needs to avoid
+     overflowing the viewport. */
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/*
+ * Pin the React Flow surface to light.
+ *
+ * React Flow v13 resolves its whole palette with `light-dark()` and sets
+ * `color-scheme: light dark` on `.react-flow` ITSELF, which overrides the
+ * `color-scheme: light` on :root above. On a machine in OS dark mode the canvas
+ * therefore painted `#141414` while the masthead, legend and panels stayed
+ * white — a black hole in the middle of a light UI, with the thin edge strokes
+ * becoming the hardest thing on screen to read. Headless Chrome reports
+ * `prefers-color-scheme: dark` by default, which is how it went unnoticed until
+ * a screenshot was taken.
+ *
+ * Setting it here rather than in the page root matters: the canvas is a
+ * separate subtree with its own colour-scheme, so the root declaration does not
+ * reach it.
+ */
+.react-flow {
+  color-scheme: light;
+  background-color: var(--bg-canvas);
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+.react-flow__controls {
+  box-shadow: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  /* xyflow's own rule sets `fill: currentColor` on the inner svg and its
+     default colour is black, so the icons rendered black-on-dark and the
+     control strip looked like an empty box. Setting `color` is what actually
+     reaches the icon; setting `fill` on the button does not. */
+  color: var(--text-secondary);
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-overlay);
+  color: var(--text-primary);
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor;
+}
+
+.react-flow__minimap {
+  background: var(--bg-raised) !important;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+/* ── Nodes ────────────────────────────────────────────────────────────── */
+
+.tnode {
+  --kind: var(--kind-unknown);
+
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 10px;
+  min-width: 168px;
+  max-width: 280px;
+  padding: 9px 12px;
+  background: var(--bg-raised);
+  /* No coloured side stripe: the glyph carries the kind, and a thick accent
+     border on one edge is the most recognisable tell of a generated UI. */
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  transition: border-color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+
+/*
+ * A destination outside the cluster is the finding this whole surface exists to
+ * surface, so the node itself says so rather than relying on the edge leading
+ * to it. The ring is a static outline that breathes slowly: enough to draw the
+ * eye on a first read, not enough to compete with the travelling particles,
+ * which are the only thing on the canvas that should feel fast.
+ *
+ * It is `::after` on the node box rather than a second element, so a node needs
+ * no extra markup to be marked and the ring can never be mistaken for content.
+ */
+.tnode[data-egress-target="true"]::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: calc(var(--radius-md) + 4px);
+  border: 1.5px solid var(--egress);
+  opacity: 0.55;
+  pointer-events: none;
+  animation: egress-breathe 3.2s var(--ease-out) infinite;
+}
+
+@keyframes egress-breathe {
+  0%,
+  100% {
+    opacity: 0.18;
+  }
+  50% {
+    opacity: 0.62;
+  }
+}
+
+/*
+ * The ring must not keep moving for a reader who asked for stillness. The
+ * blanket rule at the top of this file already collapses the duration, but it
+ * is stated here too: this animation is the one that is decorative rather than
+ * data-bearing, so it is the one where "honour the preference" is the whole
+ * answer rather than "restate the signal statically".
+ */
+@media (prefers-reduced-motion: reduce) {
+  .tnode[data-egress-target="true"]::after {
+    animation: none;
+    opacity: 0.45;
+  }
+}
+
+.tnode:hover {
+  background: var(--bg-overlay);
+  border-color: var(--border-strong);
+}
+
+.tnode[data-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.tnode[data-dimmed="true"] {
+  opacity: 0.28;
+}
+
+.tnode[data-deleted="true"] {
+  border-style: dashed;
+}
+
+.tnode__glyph {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in oklch, var(--kind) 18%, var(--bg-sunken));
+  color: var(--kind);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/*
+ * The official Kubernetes icon, sized to the same 26px box as the letter glyph
+ * so a mixed graph does not jitter between two different mark heights.
+ *
+ * `flex: none` matters: without it the image is a flex item that can shrink
+ * when a long label competes for width, and the icon distorts to a sliver.
+ *
+ * The background is deliberately absent. The glyph's tinted plate exists to make
+ * a letter legible; the official icons already carry the Kubernetes blue and
+ * their own white detail, so a plate behind them would wash out the detail and
+ * add a second hue that is not the kind colour.
+ */
+.tnode__icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  user-select: none;
+}
+
+.tnode__body {
+  min-width: 0;
+}
+
+.tnode__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tnode__meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tnode__badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  /*
+   * A badge must never be the reason a node gets wider.
+   *
+   * Node width feeds the router: the obstacle box is the measured width, and a
+   * long organisation name would push the box out past what the router planned
+   * for, which is exactly how an edge ends up crossing a node. The organisation
+   * is truncated with a tooltip carrying the full value, and the node keeps the
+   * width its label asked for.
+   */
+  max-width: 15ch;
+  /*
+   * A flex row rather than a plain truncating box.
+   *
+   * With overflow:hidden on the badge itself, a "+N more" child was clipped
+   * along with the name — "next-server (v1" lost the count that says how many
+   * more there are, which is the one part that must survive. Making the badge a
+   * flex row and giving the NAME the truncation means the count is laid out
+   * outside the ellipsis and cannot be cut.
+   */
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The truncating part of a badge. min-width:0 is what lets a flex child shrink
+   below its content width, without which the ellipsis never engages. */
+.tnode__badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * A country code is two letters and needs no ellipsis budget; the modifier
+ * exists so it is not truncated by the rule above when it happens to share a
+ * row with a long organisation name.
+ */
+.tnode__badge--code {
+  max-width: none;
+  flex: none;
+}
+
+/* ── Edges ────────────────────────────────────────────────────────────── */
+
+/*
+ * These are COMPOUND selectors on purpose, not descendant selectors.
+ *
+ * BaseEdge puts `className` on the <path> element ITSELF, alongside
+ * `react-flow__edge-path`. The original rules were written as
+ * `.edge--live .react-flow__edge-path`, which requires an ancestor with that
+ * class — and no such ancestor exists. So the rule never matched: on a live
+ * cluster 68 of 68 paths carried `edge--live` and 0 were animating, and
+ * `edge--egress` never coloured a single external edge.
+ *
+ * A descendant selector looks right and silently does nothing, which is why
+ * this went unnoticed until the graph was run against real traffic. The same
+ * trap applies to the particle overlay below, whose classes are attached to its
+ * own <g> rather than to the path.
+ */
+.react-flow__edge-path {
+  stroke: var(--border-strong);
+  stroke-width: 1.5;
+  /* Non-scaling so a zoomed-out graph does not turn into hairlines. */
+  vector-effect: non-scaling-stroke;
+}
+
+/*
+ * The base path is the WIRE: a solid line meaning "these two things are
+ * connected", which is true whether or not anything is flowing right now.
+ *
+ * It is deliberately NOT dashed and NOT animated. Motion is carried by the
+ * particle overlay instead, so a quiet edge still reads as a real connection
+ * rather than a line that has to be interpreted as "connected but idle".
+ */
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge-path.selected {
+  stroke: var(--accent);
+  stroke-width: 2;
+  /* A soft halo on the ONE selected edge is affordable; on every edge it is not. */
+  filter: drop-shadow(0 0 3px color-mix(in oklch, var(--accent) 55%, transparent));
+}
+
+/* Egress is the finding: thicker as well as coloured, so it survives greyscale. */
+.react-flow__edge-path.edge--egress {
+  stroke: var(--egress);
+  stroke-width: 2.25;
+}
+
+.react-flow__edge-path.edge--dimmed {
+  opacity: 0.16;
+}
+
+/*
+ * Failing edges are deliberately NOT tinted.
+ *
+ * Tinting them was tried and reverted: 30 of 66 edges had failures, so nearly
+ * half the graph turned red and the signal became noise. A failure is surfaced
+ * by the label badge and by the errors panel, and the edge is raised by zIndex
+ * so it is not buried -- which is enough without recolouring the whole canvas.
+ */
+
+/* Hovered edges are raised and thickened, so the line under the cursor is
+   identifiable in a fan of twenty. */
+.react-flow__edge-path.edge--hovered {
+  stroke-width: 2.75;
+  opacity: 1;
+}
+
+/* ── Edge motion ──────────────────────────────────────────────────────── */
+
+/*
+ * The overlay group must never intercept the pointer.
+ *
+ * The particles travel along the same curve as the interaction path, so a
+ * pointer-events-enabled overlay would sit exactly on top of the hit target
+ * and swallow the hover. The visible symptom would be an edge that flickers in
+ * and out of hover state as dots pass under the cursor.
+ */
+.edge__flow {
+  pointer-events: none;
+}
+
+/*
+ * A travelling dot.
+ *
+ * The halo is a wide translucent stroke rather than a `filter: drop-shadow`:
+ * filters force a re-rasterisation of the filtered subtree on every animation
+ * frame, and at 132 moving dots that is the difference between a smooth canvas
+ * and a stuttering one. A stroke paints in the same pass as the fill.
+ */
+.edge__particle {
+  fill: var(--flow);
+  stroke: color-mix(in oklch, var(--flow) 26%, transparent);
+  stroke-width: 5px;
+  vector-effect: non-scaling-stroke;
+}
+
+/*
+ * Egress traffic keeps its hue in motion, so the finding is legible even when
+ * the eye is following the dots rather than reading the line.
+ */
+.edge__flow--egress .edge__particle {
+  fill: var(--egress);
+  stroke: color-mix(in oklch, var(--egress) 26%, transparent);
+}
+
+/*
+ * A dimmed edge is one the current selection has filtered out. Its particles
+ * must dim with it, or a faded line would still carry bright moving dots.
+ */
+.react-flow__edge[data-dimmed="true"] .edge__flow,
+.edge__flow--dimmed {
+  opacity: 0.16;
+}
+
+/*
+ * The static dash twin is hidden by default: with motion available, the
+ * particles already say "live" and a dashed line underneath would double it.
+ */
+.edge__flow-rest {
+  display: none;
+}
+
+/*
+ * Respect the reduced-motion preference.
+ *
+ * `animateMotion` is SMIL, not a CSS animation, so the blanket
+ * `animation-duration` override at the top of this file cannot stop it. The
+ * particles are therefore removed outright for a reader who has asked for
+ * stillness, and a static dashed line takes their place: the edge still says
+ * "live", it just does not move to say it. Without the swap, honouring the
+ * preference would silently erase the signal instead of restating it.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .edge__particle {
+    display: none;
+  }
+
+  .edge__flow-rest {
+    display: block;
+    stroke: var(--flow);
+    stroke-width: 1.5;
+    stroke-dasharray: 5 5;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .edge__flow--egress .edge__flow-rest {
+    stroke: var(--egress);
+  }
+}
+
+.edge-label {
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.edge-label--egress {
+  border-color: var(--egress-dim);
+  color: var(--egress);
+}
+
+/* ── Detail panel ─────────────────────────────────────────────────────── */
+
+/*
+ * Docked beside the canvas as a flex sibling, so it can never cover a node.
+ * The shell is a column, so this row wrapper is what puts the canvas and the
+ * panel side by side.
+ */
+.workspace {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workspace > .canvas {
+  flex: 1 1 auto;
+}
+
+.panel {
+  flex: 0 0 320px;
+  background: var(--bg-raised);
+  border-left: 1px solid var(--border-subtle);
+  padding: 14px 16px;
+  overflow-y: auto;
+}
+
+.panel__title {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.panel__sub {
+  margin: 0 0 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.panel__dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0 0 12px;
+  font-size: 12px;
+}
+
+.panel__dt {
+  color: var(--text-muted);
+}
+
+.panel__dd {
+  margin: 0;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.panel__note {
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/*
+ * A labelled group inside the panel, for figures that need their own heading
+ * rather than another row in the main list.
+ *
+ * The direction split gets one because it answers a different question from the
+ * lifecycle counters above it: "who initiated this" rather than "how much
+ * happened". Burying it as three more rows would make it read as more lifecycle
+ * data.
+ */
+.panel__section {
+  margin: 0 0 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.panel__heading {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* The note inside a section has no rule of its own: the section already drew
+   one, and a second would read as a separate block. */
+.panel__section .panel__note {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* ── Node detail lists ─────────────────────────────────────────────────── */
+
+/*
+ * A label or container list is two columns: the name, and the value it carries.
+ * The grid rather than a flex row because the values are long — an image
+ * reference is routinely longer than the panel — and a flex row would push the
+ * name out of sight rather than wrap under it.
+ */
+.panel__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.panel__item {
+  display: grid;
+  grid-template-columns: minmax(0, 40%) minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.panel__item-name {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.panel__item-value {
+  color: var(--text-primary);
+  /* An image reference and a label value are both long and have no natural
+     break point, so break anywhere rather than overflow the docked panel. */
+  overflow-wrap: anywhere;
+}
+
+/*
+ * A label row stacks its key above its value rather than side by side.
+ *
+ * A Kubernetes label key is `prefix/name` with a domain prefix, and in a
+ * two-column row it wrapped mid-token: `app.kubernetes.io/c` then `omponent`,
+ * which reads as two keys rather than one. Stacked, the key has the panel's full
+ * width and the name stays whole.
+ */
+.panel__label {
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.panel__label-key {
+  display: block;
+  color: var(--text-primary);
+}
+
+/*
+ * The domain prefix is dimmed so the name is what the eye lands on: an operator
+ * matching on `app=coredns` is reading the name, and a cluster with every label
+ * prefixed `app.kubernetes.io/` gains nothing from repeating it at full contrast
+ * on every row.
+ */
+.panel__label-prefix {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.panel__label-value {
+  display: block;
+  color: var(--text-secondary);
+  padding-left: 8px;
+  overflow-wrap: anywhere;
+}
+
+/* A pod UID is not something to wrap mid-word: it is read by copying, and a
+   hyphen-free 36 characters broken across lines is unreadable either way — but
+   monospace at least makes it obviously an identifier rather than prose. */
+.panel__dd--mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* ── Sparkline ────────────────────────────────────────────────────────── */
+
+.spark {
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin-bottom: 12px;
+}
+
+.spark__line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark__area {
+  fill: var(--accent-dim);
+  opacity: 0.25;
+}
+
+.spark__empty {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ── Legend ───────────────────────────────────────────────────────────── */
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 10px 12px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 560px;
+}
+
+.legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend__swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.legend__dash {
+  width: 18px;
+  height: 0;
+  border-top: 2px dashed var(--text-secondary);
+}
+
+/*
+ * The legend's dot is the particle itself, halo and all, so the swatch a
+ * reader matches against the canvas is the mark that is actually on the
+ * canvas rather than an approximation of it.
+ */
+.legend__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--flow);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--flow) 26%, transparent);
+}
+
+/* ── States ───────────────────────────────────────────────────────────── */
+
+.state {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+}
+
+.state__inner {
+  max-width: 420px;
+}
+
+.state__title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.state__body {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.state__body--error {
+  color: var(--warn);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Errors panel ─────────────────────────────────────────────────────── */
+
+/*
+ * A count without a list is not actionable: the graph showed that edges were
+ * failing and gave an operator no way to find out which or why. This is that
+ * list, collapsed by default so it does not push the graph down the page.
+ */
+.errors {
+  border-bottom: 1px solid color-mix(in oklch, var(--danger) 28%, transparent);
+  background: color-mix(in oklch, var(--danger) 6%, var(--bg-canvas));
+  font-size: 12px;
+}
+
+.errors__toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.errors__toggle:hover {
+  background: color-mix(in oklch, var(--danger) 10%, var(--bg-canvas));
+}
+
+.errors__count {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--danger);
+}
+
+.errors__label {
+  flex: 1;
+  color: var(--text-secondary);
+}
+
+.errors__chevron {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.errors__note {
+  margin: 0;
+  padding: 0 16px 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  max-width: 78ch;
+}
+
+.errors__list {
+  margin: 0;
+  padding: 0 8px 10px;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.errors__row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.errors__row:hover {
+  background: var(--bg-overlay);
+}
+
+.errors__pair {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.errors__arrow {
+  margin: 0 6px;
+  color: var(--text-muted);
+}
+
+.errors__meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.errors__num {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--danger);
+}
+
+/* ── Edge label sub-parts ─────────────────────────────────────────────── */
+
+.edge-label__err {
+  margin-left: 6px;
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.edge-label__tag {
+  margin-left: 6px;
+  color: var(--egress);
+  font-weight: 600;
+}
+
+.edge-label--errors {
+  border-color: color-mix(in oklch, var(--danger) 45%, transparent);
+}
+
+/* ── Findings panel ───────────────────────────────────────────────────── */
+
+/*
+ * The findings panel sits in the same stack as the legend, and is deliberately
+ * NOT a banner: a degradation is a property of the whole view and must not be
+ * dismissible, whereas a finding is one item in a list the operator works
+ * through.
+ */
+.findings {
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  max-width: 560px;
+}
+
+.findings--empty {
+  padding: 10px 12px;
+}
+
+.findings__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  background: none;
+  border: 0;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.findings__title {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.findings__count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.findings__chevron {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.findings__none {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.findings__list {
+  margin: 0;
+  padding: 0 0 4px;
+  list-style: none;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.findings__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 12px;
+  background: none;
+  border: 0;
+  border-left: 3px solid transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.findings__item:hover {
+  background: color-mix(in oklch, var(--text-primary) 5%, transparent);
+}
+
+.findings__item[data-selected="true"] {
+  background: color-mix(in oklch, var(--text-primary) 9%, transparent);
+}
+
+/*
+ * The severity stripe is the only place severity is carried by colour, and it is
+ * never the only signal: the word is drawn beside it in .findings__severity, so
+ * the list is readable in greyscale.
+ */
+.findings__item[data-severity="high"] {
+  border-left-color: var(--danger);
+}
+
+.findings__item[data-severity="medium"] {
+  border-left-color: var(--warn);
+}
+
+.findings__item[data-severity="low"] {
+  border-left-color: var(--text-muted);
+}
+
+.findings__severity {
+  flex: none;
+  width: 52px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding-top: 1px;
+}
+
+.findings__item[data-severity="high"] .findings__severity {
+  color: var(--danger);
+}
+
+.findings__item[data-severity="medium"] .findings__severity {
+  color: var(--warn);
+}
+
+.findings__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.findings__overlay {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.findings__detail {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* The canvas stack: findings above the legend, both in the same corner.
+   Column rather than row because a finding's detail text is long and the legend
+   is wide — side by side they would each get half a width neither can use. */
+.canvas-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+/*
+ * The namespace sub-line, under a node's label.
+ *
+ * It exists because a pod name is not unique across a cluster: "web" in "prod"
+ * and "web" in "staging" are different things, and the card could not previously
+ * tell them apart. Dimmer and smaller than the label so the label stays the
+ * primary identifier, but present without a click.
+ */
+.tnode__sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * An endpoint row in the edge drawer.
+ *
+ * A button rather than static text so the reader can go straight to the node,
+ * which is the follow-up question an edge raises. The role ("from"/"to") is
+ * text, not an arrow glyph: an arrow is ambiguous about direction on a
+ * bidirectional edge, and the word is not.
+ */
+.panel__endpoint {
+  padding: 2px 0;
+}
+
+.panel__endpoint-btn {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 2px 8px;
+  width: 100%;
+  padding: 5px 6px;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.panel__endpoint-btn:hover {
+  background: color-mix(in oklch, var(--text-primary) 6%, transparent);
+  border-color: var(--border-subtle);
+}
+
+.panel__endpoint-role {
+  grid-row: 1 / span 2;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding-top: 2px;
+}
+
+.panel__endpoint-name {
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.panel__endpoint-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The "+N more" on a container or process badge.
+ *
+ * flex: none is the whole point: it stops the count from being squeezed by the
+ * truncating name beside it, so the number survives when the name does not.
+ */
+.tnode__badge-more {
+  flex: none;
+  color: var(--text-muted);
+}

@@ -1,0 +1,361 @@
+# KUBELIUM topology GraphQL schema.
+#
+# DESIGN CONSTRAINTS
+#
+# - `connections` counts DISTINCT flows, never kernel observations. The sensor
+#   emits no byte counts, so nothing here implies volume.
+# - Every topology response carries `degraded`. A security engineer must never
+#   conclude "no egress exists" from a graph that simply did not see it.
+# - `scope` is required on the subscription: without it every browser tab would
+#   fan out the whole cluster, which is a cheap denial of service.
+
+"Granularity of a view. Aggregation happens once at pod level and rolls up on read."
+enum Level {
+  NAMESPACE
+  WORKLOAD
+  POD
+}
+
+"What a node represents."
+enum NodeKind {
+  NAMESPACE
+  WORKLOAD
+  POD
+  SERVICE
+  HOST
+  EXTERNAL
+  UNKNOWN
+  """
+  A private-network address that resolved to neither a pod nor a Service,
+  including RFC 6598 CGNAT.
+
+  Distinct from UNKNOWN because the two answer different questions. An unknown
+  node is a gap in attribution — "we could not work out what this is". A LAN peer
+  is a positive statement: a machine on your network, reachable, worth noticing.
+  Collapsing them would hide that difference, and a rising unknown bucket is the
+  signal that identity is falling behind, which a LAN peer is not.
+  """
+  LAN_PEER
+  """
+  A cloud instance metadata service endpoint.
+
+  Its own kind rather than a LAN peer with a badge, because the finding is
+  categorically different. A LAN peer is a machine that happens to be reachable;
+  IMDS is the address that hands out cloud credentials to whoever asks, and a pod
+  that can reach it can often read the node's IAM role. SSRF against it is one of
+  the highest-yield escalations in cloud security.
+
+  It was previously classified as an internal SERVICE — 169.254.169.254 is
+  link-local, so it matched the private-address test — which made the single most
+  security-relevant address in the graph look like an ordinary internal
+  dependency.
+  """
+  IMDS
+}
+
+"Why a view is incomplete."
+enum DegradationCode {
+  IDENTITY_UNSYNCED
+  NO_SENSORS
+  TRUNCATED_FLOWS
+  EDGES_DROPPED
+  UNKNOWN_NODES
+  INGEST_STALE
+}
+
+"One reason a view is incomplete."
+type Degradation {
+  code: DegradationCode!
+  "Human-readable explanation, including what it means for the conclusion drawn."
+  detail: String!
+}
+
+type Node {
+  "Stable identity, kind-prefixed so a pod and a service cannot collide."
+  key: String!
+  kind: NodeKind!
+  "What to draw. Never a raw key."
+  label: String!
+  namespace: String
+  name: String
+  podUID: String
+  "The cluster node this endpoint runs on."
+  clusterNode: String
+  """
+  The controller that owns this pod ("Deployment"), resolved by walking the
+  owner chain to its top.
+
+  Null when the owner chain is not known, which is NOT the same as a pod with no
+  controller: it can also mean the identity service has not resolved this pod
+  yet. A client must not read null as "this is a bare Pod".
+  """
+  workloadKind: String
+  """
+  The controller's name ("coredns"), without the replica hash.
+
+  This is what the WORKLOAD view groups by. Without it the view groups by pod
+  name and is indistinguishable from POD level -- which is exactly what a live
+  cluster showed before this field existed.
+  """
+  workloadName: String
+  "A pod that no longer exists but is retained so a late event resolves."
+  deleted: Boolean!
+  """
+  Offline MaxMind enrichment for an external peer.
+
+  Null when no database is mounted or MaxMind has no record for the address.
+  Both are normal: the database is optional and is never baked into an image,
+  because GeoLite2 is CC BY-SA 4.0 and ShareAlike would conflict with this
+  project's Apache-2.0 licensing.
+
+  Render null as "not enriched", never as a location with empty fields.
+  """
+  geo: Geo
+  """
+  The executables seen opening sockets from this node.
+
+  Which binary is making a connection is the question a pod name cannot answer:
+  a pod running three containers has three possible answers, and "the pod talks
+  to X" is not actionable when the finding is that a specific process does.
+
+  Empty when the sensor resolved none, which is a real state — a listening
+  socket with no accepted connection carries pid 0 and no comm.
+
+  At NAMESPACE level this is a union across the namespace's pods, so a client
+  must show a count rather than implying a single process.
+  """
+  processes: [Process!]!
+  """
+  The Kubernetes labels on this node's pod.
+
+  What makes the graph filterable the way an operator already thinks: "everything
+  with app=coredns", "everything in the payments team". Without them a node can
+  only be found by its generated name, and a pod name is a ReplicaSet hash nobody
+  can type from memory.
+
+  At a ROLLED-UP level these are the INTERSECTION across the group's members, not
+  a union: a namespace holding `app=coredns` and `app=metrics-server` has no
+  single `app`, and a union would let a filter match pods that do not carry the
+  label. An intersection only ever reports a label true of EVERY member, so a
+  match at namespace level means every pod in it matches.
+
+  Empty therefore means "no label is common to every member", which is
+  indistinguishable from a pod with no labels — and both render honestly as no
+  labels. Drill to pod level to see what individual pods carry.
+  """
+  labels: [Label!]!
+  """
+  The container images running on this node's pod.
+
+  The image answers "what is actually running", which a process name does not:
+  `python3` says nothing about which of forty images it came from, and a tag is
+  how an operator decides whether a CVE applies.
+
+  At a ROLLED-UP level this is a UNION across members, deduplicated by image —
+  deliberately unlike labels. A namespace running six images genuinely runs six
+  images, and an image in the list really is in the group, so a union cannot
+  produce a false positive the way a label union can.
+
+  Empty for a node that is not a pod, and for a pod whose status the identity
+  service has not reported yet — which is a real state, not an error.
+  """
+  containers: [Container!]!
+}
+
+"""
+A Kubernetes label on a pod.
+
+A list of key/value pairs rather than a map: GraphQL has no map type, and a
+scalar-list of strings would lose which key a value belongs to.
+"""
+type Label {
+  key: String!
+  value: String!
+}
+
+"""
+One container in a pod.
+"""
+type Container {
+  "The container name within the pod (\"nginx\", \"istio-proxy\")."
+  name: String
+  "The image reference (\"docker.io/library/nginx:1.27\")."
+  image: String
+  """
+  The resolved image digest, which is what identifies an image when a tag has
+  been re-pushed.
+  """
+  imageID: String
+  """
+  Whether the container is currently running.
+
+  Carried because a terminated init container still appears in a pod's status,
+  and drawing it the same as a running one would claim something is executing
+  that is not.
+  """
+  running: Boolean!
+}
+
+"""
+The executable behind a socket.
+"""
+type Process {
+  "Process ID. 0 when the sensor could not attribute one."
+  pid: Int!
+  "The kernel's 15-character task name (\"coredns\", \"k3s-server\")."
+  comm: String
+  "Resolved executable path."
+  exePath: String
+  "Systemd unit for a host process, parsed from the cgroup path."
+  systemdUnit: String
+}
+
+"""
+What an offline MaxMind database says about an external peer.
+
+Coordinates are deliberately absent. MaxMind warns they must not be used to
+identify a particular address or household, and a security surface that renders
+a map pin invites exactly that use. Country and city carry the same
+investigative value without the precision.
+"""
+type Geo {
+  "Autonomous system number, null when absent."
+  asn: Int
+  "Registered organisation for the ASN — the field that distinguishes a known cloud provider from unfamiliar infrastructure."
+  asOrg: String
+  "ISO 3166-1 alpha-2 code."
+  country: String
+  countryName: String
+  city: String
+  "First subdivision (state/province), English name."
+  region: String
+}
+
+type Edge {
+  id: ID!
+  src: String!
+  dst: String!
+  protocol: String
+  portClass: String
+  "Distinct flows, not kernel observations."
+  connections: Int!
+  "Flows first seen in the current bucket. Drives animation: an edge with no new flows is quiet."
+  newFlows: Int!
+  closedFlows: Int!
+  "Flows evicted from a sensor's table before their lifecycle completed."
+  truncated: Int!
+  errors: Int!
+  """
+  Flows the local side ACCEPTED.
+
+  This is the field that answers "who is connecting TO us", which an edge drawn
+  source-to-target cannot: the arrow shows the graph's endpoint order, not who
+  initiated the TCP connection.
+  """
+  inbound: Int!
+  "Flows the local side initiated."
+  outbound: Int!
+  """
+  Flows whose direction the sensor never observed.
+
+  Usually the largest of the three on a live cluster (measured: 354 of 550
+  flows), because direction is set only by a connect or accept event -- a socket
+  already open when the sensor started, or one whose correlation entry was
+  evicted, never gets one.
+
+  The three sum to `connections`. Report it rather than folding it into
+  `outbound`: an inbound connection from the public internet is precisely the
+  finding this graph exists to surface, so a fabricated one is worse than a
+  missing one.
+  """
+  unknownDirection: Int!
+  lastSeen: String!
+}
+
+type Topology {
+  level: Level!
+  nodes: [Node!]!
+  edges: [Edge!]!
+  "Always \"connections\". The sensor emits no byte counts."
+  unit: String!
+  generatedAt: String!
+  "Empty means complete. Never null."
+  degraded: [Degradation!]!
+  """
+  Findings from the overlays, computed over this view's nodes and edges.
+
+  Each is a PURE FUNCTION of the topology: no extra state, no history, no second
+  data source. That is deliberate — it means a finding can never disagree with
+  the graph it is drawn over — and it is also the limitation, stated per overlay
+  rather than hidden. A graph-computed overlay can only find what the topology
+  shows.
+
+  Empty means the overlays found nothing, which is NOT the same as "nothing is
+  wrong": read `degraded` alongside it.
+  """
+  findings: [Finding!]!
+}
+
+"""
+One overlay hit.
+
+`nodes` and `edges` are what the UI highlights, so they must reference this
+view's own nodes and edges.
+"""
+type Finding {
+  "Which overlay produced this."
+  overlay: String!
+  """
+  A coarse triage hint, not a score.
+
+  Three levels rather than a number, because a number implies a precision these
+  heuristics do not have. An operator triaging a wall of findings needs to know
+  which to open first; a fabricated 0.73 does not help.
+  """
+  severity: String!
+  "Node keys involved, actor first. The UI highlights exactly these."
+  nodes: [String!]!
+  "Edge ids that constitute the finding."
+  edges: [String!]!
+  """
+  A one-line explanation that states WHY this matched, including the threshold,
+  so a reader can disagree with it without reading the source.
+  """
+  detail: String!
+}
+
+"A point in an edge's time series, which animates the graph without a second query."
+type SeriesPoint {
+  at: String!
+  connections: Int!
+  newFlows: Int!
+}
+
+type Query {
+  "Current topology at a level."
+  topology(level: Level! = NAMESPACE): Topology!
+  "Per-bucket history for one edge."
+  series(edgeId: ID!, level: Level! = NAMESPACE): [SeriesPoint!]!
+}
+
+"A change to the topology."
+type TopologyEvent {
+  "SNAPSHOT, DELTA or RESYNC."
+  kind: String!
+  sequence: Int!
+  topology: Topology
+  "Set when kind is RESYNC: the client must reconnect and take a fresh snapshot."
+  reason: String
+}
+
+type Subscription {
+  """
+  Live topology changes.
+
+  `scope` is required and must name a namespace or the whole cluster, so a
+  subscriber cannot fan out unboundedly. The stream sends a SNAPSHOT first, then
+  DELTAs. If the server cannot resume from `after`, it sends a fresh SNAPSHOT and
+  says so.
+  """
+  topologyEvents(scope: String!, level: Level! = NAMESPACE, after: Int): TopologyEvent!
+}

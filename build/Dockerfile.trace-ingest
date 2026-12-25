@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Trace-ingest image. See Dockerfile.identity for the version-pinning rationale.
+ARG GO_VERSION=1.26.12
+FROM golang:${GO_VERSION}-bookworm AS build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+ARG TARGETARCH
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath \
+      -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${DATE}" \
+      -o /out/trace-ingest ./cmd/trace-ingest
+
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+COPY --from=build /out/trace-ingest /usr/local/bin/trace-ingest
+USER 65532:65532
+EXPOSE 8081 9111
+ENTRYPOINT ["/usr/local/bin/trace-ingest"]

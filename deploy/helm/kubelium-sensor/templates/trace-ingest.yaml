@@ -1,0 +1,204 @@
+{{- if .Values.traceIngest.enabled }}
+{{- if gt (int .Values.traceIngest.replicas) 1 }}
+{{- fail "traceIngest.replicas must be 1. Two replicas would each see about half the traffic and produce two partial topologies; a distributed edge table is a v2 problem, not a flag." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    # Recreate, not RollingUpdate.
+    #
+    # A rolling update would briefly run two replicas, and each would see part
+    # of the traffic and build a different edge table. Recreate accepts a short
+    # gap -- the sensor's push queue absorbs it and drops are counted -- rather
+    # than a period of two disagreeing topologies.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.traceIngest.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # REQUIRED for the TLS Secret to be readable at all.
+        #
+        # A Secret volume is owned root:root, so a container running as 65532
+        # cannot read a 0400 file in it -- the Pod crashlooped with "permission
+        # denied" on its own certificate. fsGroup makes the kubelet chown the
+        # volume to group 65532, and 0440 then grants exactly the group read and
+        # nothing else.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trace-ingest
+          image: {{ include "kubelium.componentImage" (dict "root" . "spec" .Values.traceIngest.image) | quote }}
+          imagePullPolicy: {{ .Values.traceIngest.image.pullPolicy }}
+          args:
+            - --listen=:{{ .Values.traceIngest.service.port }}
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            - --log-level={{ .Values.traceIngest.logLevel }}
+            - --log-format={{ .Values.traceIngest.logFormat }}
+            {{- if .Values.traceIngest.identity.enabled }}
+            - --identity-url={{ printf "http://%s:%d" (include "kubelium.componentHost" (dict "root" . "component" "identity")) (int .Values.identity.service.port) }}
+            {{- end }}
+            {{- if .Values.traceIngest.tls.enabled }}
+            - --tls-cert-file=/etc/kubelium/tls/{{ .Values.traceIngest.tls.certKey }}
+            - --tls-key-file=/etc/kubelium/tls/{{ .Values.traceIngest.tls.keyKey }}
+            {{- if .Values.traceIngest.tls.caKey }}
+            - --tls-client-ca-file=/etc/kubelium/tls/{{ .Values.traceIngest.tls.caKey }}
+            {{- end }}
+            - --tls-require-client-cert={{ .Values.traceIngest.tls.requireClientCert }}
+            {{- end }}
+            {{- if .Values.traceIngest.geoip.enabled }}
+            {{- if .Values.traceIngest.geoip.cityKey }}
+            - --geo-city-db={{ .Values.traceIngest.geoip.mountPath }}/{{ .Values.traceIngest.geoip.cityKey }}
+            {{- end }}
+            {{- if .Values.traceIngest.geoip.asnKey }}
+            - --geo-asn-db={{ .Values.traceIngest.geoip.mountPath }}/{{ .Values.traceIngest.geoip.asnKey }}
+            {{- end }}
+            {{- end }}
+            {{- /*
+              The network backend is independent of the database: it is the
+              default, and a deployment may run both — the database wins where
+              it has a record. Gating these on geoip.enabled would have made
+              the default deployment lose enrichment the moment someone enabled
+              a database alongside it.
+            */}}
+            - --geo-network={{ .Values.traceIngest.geoip.network.enabled }}
+            - --geo-city-http={{ .Values.traceIngest.geoip.network.cityHttp }}
+            {{- if gt (int .Values.traceIngest.geoip.network.workers) 0 }}
+            - --geo-network-workers={{ .Values.traceIngest.geoip.network.workers }}
+            {{- end }}
+            {{- if .Values.traceIngest.geoip.network.ipapiEndpoint }}
+            - --geo-ipapi-endpoint={{ .Values.traceIngest.geoip.network.ipapiEndpoint | quote }}
+            {{- end }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (int .Values.traceIngest.memoryLimitMB) | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.traceIngest.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          readinessProbe:
+            # The listener is up and serving. Deliberately not a check that
+            # identity is synced: ingest must keep accepting records while
+            # identity is behind, and a readiness probe that failed on that
+            # would take the Service out and turn a degradation into an outage.
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.traceIngest.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            {{- if .Values.traceIngest.tls.enabled }}
+            - name: tls
+              mountPath: /etc/kubelium/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.traceIngest.geoip.enabled }}
+            - name: geoip
+              mountPath: {{ .Values.traceIngest.geoip.mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if .Values.traceIngest.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.traceIngest.tls.secretName | required "traceIngest.tls.secretName is required when TLS is enabled" }}
+            # 0440, not 0400: the file is root-owned and the process is not
+            # root, so owner-only would be unreadable. Group read is the
+            # narrowest mode that works with fsGroup.
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.traceIngest.geoip.enabled }}
+        - name: geoip
+          secret:
+            secretName: {{ .Values.traceIngest.geoip.secretName | required "traceIngest.geoip.secretName is required when GeoIP is enabled" }}
+            # 0440 for the same reason as the TLS Secret above: the file is
+            # root-owned and the process runs as 65532, so owner-only would be
+            # unreadable even with fsGroup set.
+            defaultMode: 0440
+            items:
+              {{- if .Values.traceIngest.geoip.cityKey }}
+              - key: {{ .Values.traceIngest.geoip.cityKey }}
+                path: {{ .Values.traceIngest.geoip.cityKey }}
+              {{- end }}
+              {{- if .Values.traceIngest.geoip.asnKey }}
+              - key: {{ .Values.traceIngest.geoip.asnKey }}
+                path: {{ .Values.traceIngest.geoip.asnKey }}
+              {{- end }}
+        {{- end }}
+      {{- with .Values.traceIngest.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.traceIngest.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.traceIngest.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+spec:
+  type: {{ .Values.traceIngest.service.type }}
+  selector:
+    {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.traceIngest.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

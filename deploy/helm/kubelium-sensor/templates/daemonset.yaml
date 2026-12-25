@@ -1,0 +1,196 @@
+{{- include "kubelium-sensor.validate" . -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "kubelium-sensor.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium-sensor.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "kubelium-sensor.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubelium-sensor.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Force a rollout when the config changes, since a ConfigMap mount alone
+        # does not restart Pods.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "kubelium-sensor.serviceAccountName" . }}
+      # Stated on the Pod spec as well as the ServiceAccount.
+      #
+      # Relying on the ServiceAccount alone means a Pod created with a different
+      # account would silently mount a token the sensor must never have. The
+      # Pod-level setting is what actually governs this Pod.
+      automountServiceAccountToken: false
+      # REQUIRED: eBPF reports init-namespace PIDs, so the sensor must see the
+      # host PID namespace for /host/proc/<pid> to match.
+      hostPID: {{ .Values.hostPID }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: sensor
+          image: {{ include "kubelium-sensor.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - run
+            - --config=/etc/kubelium/config.yaml
+            {{- if .Values.metrics.enabled }}
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            # The node name is injected at runtime, not baked into the
+            # ConfigMap, so one image works on every node.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+            capabilities:
+              drop:
+                {{- toYaml .Values.capabilities.drop | nindent 16 }}
+              add:
+                {{- toYaml .Values.capabilities.add | nindent 16 }}
+          {{- if .Values.probes.liveness.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.readiness.enabled }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kubelium
+              readOnly: true
+            - name: run
+              mountPath: /var/run/kubelium
+            {{- if .Values.hostMounts.procfs.enabled }}
+            - name: host-proc
+              mountPath: {{ .Values.hostMounts.procfs.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.hostMounts.cgroup.enabled }}
+            - name: cgroup
+              mountPath: {{ .Values.hostMounts.cgroup.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.hostMounts.btf.enabled }}
+            - name: btf
+              mountPath: {{ .Values.hostMounts.btf.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if and (eq .Values.config.export.mode "push") .Values.config.export.push.tlsCertFile }}
+            - name: push-tls
+              mountPath: {{ dir .Values.config.export.push.tlsCertFile }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "kubelium-sensor.fullname" . }}
+        # The ONLY writable path: the status socket. Everything else is
+        # read-only, including the root filesystem.
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        {{- if .Values.hostMounts.procfs.enabled }}
+        - name: host-proc
+          hostPath:
+            path: {{ .Values.hostMounts.procfs.hostPath }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.hostMounts.cgroup.enabled }}
+        - name: cgroup
+          hostPath:
+            path: {{ .Values.hostMounts.cgroup.hostPath }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.hostMounts.btf.enabled }}
+        - name: btf
+          hostPath:
+            path: {{ .Values.hostMounts.btf.hostPath }}
+            type: Directory
+        {{- end }}
+        {{- /*
+          The sensor's CLIENT certificate, mounted read-only from a pre-created
+          Secret. It is what makes nodeName a verified fact rather than a claim
+          in the payload: a sensor that could name any node it likes could
+          corrupt another node's edges.
+        */}}
+        {{- if and (eq .Values.config.export.mode "push") .Values.config.export.push.tlsCertFile }}
+        - name: push-tls
+          secret:
+            secretName: {{ .Values.config.export.push.tlsSecretName | required "config.export.push.tlsSecretName is required when a client certificate is configured" }}
+            defaultMode: 0400
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

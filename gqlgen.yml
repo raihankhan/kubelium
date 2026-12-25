@@ -1,0 +1,28 @@
+# gqlgen configuration.
+#
+# Generated code is COMMITTED, matching the repo's existing precedent for
+# generated artefacts (internal/bpf/gen). A reviewer can therefore see what
+# changed, and a build does not require the generator to be present.
+schema:
+  - internal/graph/graphql/schema.graphqls
+
+exec:
+  filename: internal/graph/graphql/generated.go
+  package: graphql
+
+model:
+  filename: internal/graph/graphql/models_gen.go
+  package: graphql
+
+resolver:
+  layout: follow-schema
+  dir: internal/graph/graphql
+  package: graphql
+
+omit_slice_element_pointers: true
+omit_getters: true
+
+# Hand-written types live in this package, so gqlgen binds to them rather than
+# generating duplicates that could drift.
+autobind:
+  - github.com/raihankhan/kubelium/internal/graph/graphql

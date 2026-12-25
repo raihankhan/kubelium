@@ -1,0 +1,648 @@
+# KUBELIUM — default values.
+#
+# The chart ships the whole pipeline: sensor -> trace-ingest -> identity ->
+# graph-api -> ui. Each component can be disabled independently, so a cluster
+# running only the sensor renders exactly what it did before.
+#
+# The security-relevant sensor defaults are the MINIMUM verified to work on the
+# tested kernels (linuxkit 6.12 arm64 and 5.15 amd64). Do not widen them
+# without re-verifying.
+
+# Settings shared by every component.
+global:
+  # Prepended to every image repository. Set it for a private registry so one
+  # value covers all five images instead of five.
+  imageRegistry: ""
+  imagePullSecrets: []
+
+image:
+  repository: kubelium/sensor
+  tag: "0.1.0"
+  # Pin by digest for production. A tag is mutable, so a tag alone cannot
+  # guarantee that the audited image is the one that runs.
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Node selection.
+#
+# The sensor only runs on Linux: eBPF, procfs and cgroup v2 are Linux-only.
+nodeSelector:
+  kubernetes.io/os: linux
+
+# Tolerations. A DaemonSet that cannot schedule onto a tainted node silently
+# leaves that node unobserved, so the default tolerates the common node taints
+# rather than leaving gaps in coverage.
+tolerations:
+  - operator: Exists
+
+affinity: {}
+priorityClassName: ""
+
+# Extra labels/annotations for the DaemonSet and its Pods.
+podLabels: {}
+podAnnotations: {}
+
+# --- security ----------------------------------------------------------------
+#
+# Verified minimum capability set. Do NOT add privileged: it is not required
+# and would grant far more than the sensor needs.
+securityContext:
+  # BPF loading requires root on the kernels tested. This is the one
+  # unavoidable privilege; everything else is dropped.
+  runAsUser: 0
+  runAsGroup: 0
+  # The sensor never needs to gain privileges beyond those granted at start.
+  allowPrivilegeEscalation: false
+  # No writable root filesystem: the only writable path is the emptyDir below.
+  readOnlyRootFilesystem: true
+
+capabilities:
+  drop:
+    - ALL
+  add:
+    # Load and attach BPF programs.
+    - BPF
+    # Attach performance/tracepoint programs.
+    - PERFMON
+    # Required on kernels before 5.11, where memcg accounting had not yet
+    # replaced RLIMIT_MEMLOCK. Harmless on newer kernels.
+    - SYS_RESOURCE
+    #
+    # NOT included, deliberately:
+    #   SYS_PTRACE — would permit ptrace-style inspection of other tenants'
+    #                processes. Only needed to read /proc/<pid>/exe for
+    #                processes that started before the sensor; the exec
+    #                tracepoint already supplies exePath for the rest, and
+    #                those processes report identityStatus=partial instead.
+    #   NET_ADMIN  — not needed for read-only observation.
+
+# --- host mounts -------------------------------------------------------------
+#
+# All read-only. The sensor only reads.
+hostMounts:
+  # eBPF reports INIT-NAMESPACE PIDs, so /host/proc must be the HOST procfs and
+  # hostPID must be true, or every process lookup fails.
+  procfs:
+    enabled: true
+    hostPath: /proc
+    mountPath: /host/proc
+  cgroup:
+    enabled: true
+    hostPath: /sys/fs/cgroup
+    mountPath: /sys/fs/cgroup
+  btf:
+    enabled: true
+    hostPath: /sys/kernel/btf
+    mountPath: /sys/kernel/btf
+  # NOT mounted, deliberately:
+  #   /sys/fs/bpf          — the sensor never pins programs; cilium/ebpf holds
+  #                          fds, so no bpffs is needed.
+  #   /sys/kernel/tracing  — tp_btf needs no tracefs mount. A perf-event
+  #                          tracepoint would require it, which is why tp_btf
+  #                          is used instead.
+  #   containerd socket    — container identity comes from cgroup v2 and the
+  #                          Pod's containerStatuses, so no runtime socket and
+  #                          no extra privilege.
+
+# hostPID is REQUIRED: without it /host/proc/<pid> does not match the PID the
+# kernel reported, and every process lookup fails.
+hostPID: true
+
+# --- resources ---------------------------------------------------------------
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    # Bounded so a misbehaving sensor cannot starve the node.
+    #
+    # This is a CEILING, not a measurement. A 50-minute soak reached 209 MB RSS
+    # after the closedCookie/generation leak was fixed, so 256Mi leaves roughly
+    # 50 MB of headroom -- real, but not generous. The earlier claim that the
+    # steady-state footprint was "well under this" was false: 404 MB was
+    # measured before the fix. Re-measure before lowering it.
+    cpu: 500m
+    memory: 256Mi
+
+# --- service / RBAC ----------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+# --- metrics -----------------------------------------------------------------
+metrics:
+  enabled: true
+  port: 9108
+  # A Service is optional; most users scrape the Pod directly via annotations.
+  service:
+    enabled: false
+    type: ClusterIP
+    port: 9108
+
+# --- sensor configuration ----------------------------------------------------
+config:
+  agent:
+    # nodeName is injected from the downward API at runtime, not here.
+    clusterID: ""
+    hostID: ""
+
+  ebpf:
+    enabled: true
+    tcp:
+      connect: true
+      accept: true
+      lifecycle: true
+    udp:
+      enabled: true
+    dns:
+      enabled: true
+
+  process:
+    enabled: true
+    executable: true
+    systemd: true
+    # Process ARGUMENTS are never collected. The sensor rejects a config that
+    # enables this.
+    arguments: false
+
+  container:
+    enabled: true
+    runtime: containerd
+
+  kubernetes:
+    # FALSE, and the chart refuses to render it any other way.
+    #
+    # Kubernetes enrichment moved OUT of the privileged sensor into the identity
+    # service, which runs one cluster-wide watch. The sensor therefore needs no
+    # API access at all: no ClusterRole, no token, nothing for an attacker who
+    # compromises a privileged Pod to read.
+    #
+    # The wire contract keeps `kubernetes.*`, but that object is empty by
+    # design. trace-ingest resolves identity from the identity service's change
+    # stream instead, so namespaces still appear in the graph.
+    enabled: false
+    nodeScoped: true
+    kubeconfig: ""
+
+  flow:
+    aggregationWindow: 5s
+    idleTimeout: 60s
+    maximumEntries: 100000
+
+  export:
+    # push POSTs NDJSON batches to trace-ingest. stdout is the historical
+    # default and remains available for a sensor-only deployment.
+    mode: push
+    format: jsonl
+    # The per-event raw observation stream is OFF by default. A TCP connection
+    # produces roughly eleven kernel observations, and exporting a record for
+    # each one multiplies the sensor's cost by an order of magnitude for facts
+    # the flow record already summarises. Enable only for kernel-level
+    # debugging. UDP and DNS are unaffected: they have no flow-record path, so
+    # their per-event records are always exported.
+    rawObservations: false
+
+    push:
+      # Rendered by the template from traceIngest, so it is not set here. The
+      # endpoint must name the in-cluster Service and the port, and the scheme
+      # must match whether trace-ingest TLS is enabled.
+      #
+      # endpoint: ""
+      queueBytes: 33554432
+      flushInterval: 1s
+      requestTimeout: 10s
+
+      # mTLS material for the sensor's CLIENT certificate. The files come from
+      # a pre-created Secret; the chart does NOT generate a CA, because a
+      # self-generated CA nobody audited is not a trust root.
+      #
+      # Setting tlsCertFile mounts the Secret at its directory and enables all
+      # three flags, so there is one switch rather than three that can drift.
+      # Leave tlsCertFile empty to run plaintext against an allowPlaintext
+      # listener.
+      tlsSecretName: ""
+      tlsCertFile: ""
+      tlsKeyFile: ""
+      tlsCAFile: ""
+
+  buffer:
+    maximumMemoryMB: 64
+    # maximumDiskMB was REMOVED, not deprecated.
+    #
+    # The sensor runs with readOnlyRootFilesystem: true, so there is no disk to
+    # spool to. Keeping the field would let an operator set it and believe a
+    # disk spool exists.
+
+  runtime:
+    # Soft ceiling handed to the Go runtime as GOMEMLIMIT. Keep this at roughly
+    # 80% of resources.limits.memory so a growth regression surfaces as GC
+    # pressure rather than an OOM kill. An explicit GOMEMLIMIT env var
+    # overrides this.
+    memoryLimitMB: 200
+
+  logging:
+    level: info
+    format: json
+
+  paths:
+    procfs: /host/proc
+    cgroupfs: /sys/fs/cgroup
+    btf: /sys/kernel/btf/vmlinux
+    socket: /var/run/kubelium/kubelium.sock
+
+# --- probes ------------------------------------------------------------------
+#
+# The probe endpoints are served by the metrics server. They report process
+# liveness, not feature health: a degraded node must still be scraped, because
+# kubelium_degraded_reasons is how an operator learns about it.
+probes:
+  liveness:
+    enabled: true
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# --- upgrade -----------------------------------------------------------------
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    # One node at a time, so a bad release cannot remove observation from the
+    # whole fleet at once.
+    maxUnavailable: 1
+
+# Graceful shutdown: the sensor flushes buffered records and detaches programs.
+terminationGracePeriodSeconds: 30
+
+podSecurityContext:
+  # The sensor needs no host filesystem access beyond the explicit mounts.
+  fsGroup: 0
+  seccompProfile:
+    # Unconfined is required: loading BPF programs is not permitted under the
+    # RuntimeDefault seccomp profile.
+    type: Unconfined
+
+extraArgs: []
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
+
+# =============================================================================
+# Pipeline services
+#
+# Each block is independent. Disabling one leaves the others running, so a
+# cluster can adopt the pipeline incrementally.
+# =============================================================================
+
+# --- trace-ingest ------------------------------------------------------------
+#
+# Aggregates sensor flow records into a topology edge table.
+#
+# SINGLE REPLICA, and the chart enforces it. Two replicas would each see about
+# half the traffic and produce two partial topologies; a distributed edge table
+# is a v2 problem, not a flag.
+traceIngest:
+  enabled: true
+  replicas: 1
+
+  image:
+    repository: kubelium/trace-ingest
+    tag: "0.1.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 8081
+
+  # TLS is ON by default and requires a pre-created Secret.
+  #
+  # Sensor records carry pod UIDs, executable paths, command names, cgroup paths
+  # and DNS question names. In plaintext across a cluster network, that is a map
+  # of which workload runs what and talks to whom -- the same information the
+  # product exists to protect.
+  tls:
+    enabled: true
+    # REQUIRED when enabled. The chart does not generate a CA.
+    secretName: ""
+    # Keys inside the Secret.
+    certKey: tls.crt
+    keyKey: tls.key
+    caKey: ca.crt
+    # Refuse connections without a verified client certificate. This is what
+    # makes mTLS mutual rather than merely encrypted.
+    requireClientCert: true
+    # Set true ONLY to accept plaintext deliberately. The chart refuses to
+    # render a plaintext listener otherwise.
+    allowPlaintext: false
+
+  # The identity mirror. Without it, pods resolve to unknown nodes once the
+  # sensor has no API access.
+  identity:
+    enabled: true
+
+  # Offline GeoIP enrichment for external peers. DISABLED by default.
+  #
+  # The database is MOUNTED, never baked into the image. GeoLite2 is licensed
+  # CC BY-SA 4.0: redistribution with attribution is permitted, but ShareAlike
+  # would arguably make an image containing the file a derivative work, which
+  # conflicts with this project's Apache-2.0 licensing. Mounting sidesteps the
+  # question and costs nothing operationally — the database is refreshed on its
+  # own schedule by whoever downloads it, not by a sensor release.
+  #
+  # The Secret is NOT created by this chart. Provision it yourself:
+  #
+  #   kubectl -n kubelium create secret generic kubelium-geoip \
+  #     --from-file=GeoLite2-City.mmdb=/path/GeoLite2-City.mmdb \
+  #     --from-file=GeoLite2-ASN.mmdb=/path/GeoLite2-ASN.mmdb
+  #
+  # MaxMind requires a (free) account to download GeoLite2, so the chart can
+  # neither ship nor fetch one.
+  geoip:
+    # The offline MaxMind database is an OPT-IN upgrade and is disabled by
+    # default.
+    #
+    # It is disabled because MaxMind requires an account to download GeoLite2, so
+    # a deployment that has not provisioned one would otherwise get no
+    # enrichment at all. The network backend below covers that case and needs no
+    # secret; a database wins where it has a record.
+    enabled: false
+    # REQUIRED when enabled.
+    secretName: ""
+    # Keys inside the Secret. Either may be omitted, which disables that half:
+    # an ASN-only deployment is legitimate, since ASN is the field that
+    # distinguishes a known cloud provider from unfamiliar infrastructure.
+    cityKey: GeoLite2-City.mmdb
+    asnKey: GeoLite2-ASN.mmdb
+    # Where the files are mounted inside the container.
+    mountPath: /etc/kubelium/geoip
+
+    # The network backend, enabled by DEFAULT.
+    #
+    # ASN, organisation and country come from Team Cymru's DNS service, which
+    # travels the resolver the cluster already uses and has no rate limit worth
+    # designing around. A fresh install therefore gets enrichment without
+    # provisioning a database or a secret.
+    #
+    # Lookups are ASYNCHRONOUS: a cache hit returns immediately on the ingest hot
+    # path, and a miss enqueues without blocking record acceptance. A result
+    # appears on a later snapshot. This matters because a DNS timeout is
+    # seconds, and one unreachable resolver would otherwise turn an enrichment
+    # outage into a data-loss outage.
+    network:
+      enabled: true
+
+      # City and region over HTTP, from ip-api.com.
+      #
+      # Off by default for two reasons: it is rate-limited to 45 requests a
+      # minute without a key, and it needs an HTTP egress exception the sensor's
+      # NetworkPolicy deliberately does not grant. ASN and country over DNS are
+      # the fields that distinguish a known cloud provider from unfamiliar
+      # infrastructure; city is a refinement.
+      #
+      # NOTE: enabling this requires allowing egress to ip-api.com in the
+      # NetworkPolicy, or every lookup fails silently and the city stays empty.
+      cityHttp: false
+
+      # Concurrent lookups. 0 means the default (4).
+      #
+      # Small on purpose: the ip-api limit is per source address, so concurrency
+      # does not raise throughput for that half and only increases the chance of
+      # being throttled.
+      workers: 0
+
+      # Override the city endpoint, for ip-api's pro tier or a self-hosted
+      # equivalent. Must contain one %s for the address; a base URL without it
+      # would resolve every peer to the same fixed address, so it is rejected
+      # back to the default rather than trusted.
+      ipapiEndpoint: ""
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+  # 400Mi against a 512Mi limit: a growth regression surfaces as GC pressure
+  # rather than an OOM kill.
+  memoryLimitMB: 400
+
+  logLevel: info
+  logFormat: json
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# --- identity ----------------------------------------------------------------
+#
+# One Deployment, ONE cluster-wide watch. This is the service PLAN.md §10.1
+# permits to watch the whole cluster, because there is exactly one of it.
+#
+# It is the ONLY component with a ClusterRole.
+identity:
+  enabled: true
+  replicas: 1
+
+  image:
+    repository: kubelium/identity
+    tag: "0.1.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 8080
+
+  # REQUIRED, with no default.
+  #
+  # The identity service must reach the API server, and its egress NetworkPolicy
+  # cannot be rendered without knowing the API server's address range. A wrong
+  # default would silently break identity and look like a graph bug, which is
+  # the worst possible failure mode for a component whose whole job is
+  # correctness of attribution.
+  #
+  # Find it with:
+  #   kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'
+  #
+  # A /32 is the tightest and is correct when the control plane has one address.
+  apiServerCIDR: ""
+
+  # The port the API server actually LISTENS on.
+  #
+  # Not universal: managed control planes and most kubeadm clusters use 443, but
+  # k3s serves on 6443. NetworkPolicy matches the post-DNAT destination, so a
+  # wrong port silently blocks identity's watch with nothing to explain it.
+  # Check with: sudo ss -tlnp | grep k3s-server   (or kube-apiserver)
+  apiServerPort: 443
+
+  maxPods: 10000
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+
+  memoryLimitMB: 300
+
+  logLevel: info
+  logFormat: json
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# --- graph-api ---------------------------------------------------------------
+#
+# Serves the topology over GraphQL. Holds no state of its own beyond the live
+# subscriber fan-out, so it can be restarted at any time without losing history.
+graphApi:
+  enabled: true
+  replicas: 1
+
+  image:
+    repository: kubelium/graph-api
+    tag: "0.1.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 8082
+
+  # How often to poll the pipeline and push to subscribers.
+  tick: 5s
+  # One cluster-wide subscriber is a cheap DoS, so the cap is hard.
+  maxSubscribers: 32
+  # Development only: serves the GraphQL playground at /.
+  playground: false
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  memoryLimitMB: 200
+
+  logLevel: info
+  logFormat: json
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# --- ui ----------------------------------------------------------------------
+#
+# Next.js standalone on distroless nodejs22.
+ui:
+  enabled: true
+  replicas: 1
+
+  image:
+    repository: kubelium/ui
+    tag: "0.1.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 3000
+
+  # Where the browser reaches graph-api.
+  #
+  # A relative path means "same origin", which needs the ingress to route /query
+  # to graph-api. An absolute URL is for a split deployment.
+  graphqlUrl: ""
+
+  # Only needed when the ingress does NOT route /query itself.
+  ingress:
+    enabled: false
+    className: ""
+    host: ""
+    # Additional hosts served by the SAME paths.
+    #
+    # An Ingress rule matches host AND path together, so a second host needs its
+    # own complete copy of the rules. This exists for reaching the UI through a
+    # tunnel or port-forward, where the browser sends whatever Host it was
+    # pointed at -- a single `host` made `localhost` return 404 for both / and
+    # /query, so the UI hung on "Connecting" with no error to explain it.
+    #
+    #   extraHosts:
+    #     - localhost
+    extraHosts: []
+    # Controller-specific. A GraphQL subscription is a long-lived WebSocket and
+    # a default 60s proxy read timeout severs it mid-stream, which looks like the
+    # graph silently resetting.
+    #
+    # The chart deliberately emits NO timeout annotation by default: the key
+    # differs per controller, and a hardcoded nginx annotation is silently
+    # ignored by Traefik (k3s's default), so it looked configured while doing
+    # nothing. Set the one for your controller, e.g. for nginx-ingress:
+    #
+    #   annotations:
+    #     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    #     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    annotations: {}
+    tls: []
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  # Node's old-space ceiling, as a fraction of the container limit.
+  maxOldSpaceSizeMB: 192
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# --- network policy ----------------------------------------------------------
+#
+# REQUIRES A POLICY-CAPABLE CNI. kindnet does not enforce NetworkPolicy, so on a
+# kind cluster these objects are created and do nothing. Install Calico or
+# Cilium for them to have effect; otherwise the security they imply is
+# decorative.
+networkPolicy:
+  enabled: true
+  # CoreDNS, for the sensor's own name resolution. REQUIRED: without it every
+  # lookup fails.
+  dnsCIDR: "10.96.0.10/32"
+  # Extra egress for the sensor beyond trace-ingest and DNS. Keep this empty.
+  sensorExtraEgress: []
+
+# --- observability -----------------------------------------------------------
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}

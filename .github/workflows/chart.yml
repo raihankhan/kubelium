@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publishes the Helm chart as an OCI artifact.
+#
+# The chart is published separately from the images so a chart-only fix does
+# not require rebuilding five container images.
+
+name: chart
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  CHART_DIR: deploy/helm/kubelium-sensor
+
+jobs:
+  publish:
+    name: publish chart
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
+
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.16.3
+
+      - name: lint
+        run: |
+          helm lint "$CHART_DIR" \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls
+
+      - name: template
+        # The REAL gate, not the lint above.
+        #
+        # `helm lint` reports a `fail` from a template as [INFO] and still
+        # exits 0, so a chart whose validators reject the configuration would
+        # lint clean and publish broken. Only `helm template` propagates the
+        # failure. Verified on a real cluster: lint passed on values the
+        # validator had just refused.
+        run: |
+          helm template test "$CHART_DIR" \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls >/dev/null
+
+      - name: template refuses an insecure configuration
+        # A gate that is never exercised in the negative direction proves
+        # nothing: it could be passing because the validator never runs.
+        run: |
+          if helm template test "$CHART_DIR" --set traceIngest.tls.secretName=t >/dev/null 2>&1; then
+            echo "::error::the chart accepted a configuration with no identity.apiServerCIDR"
+            exit 1
+          fi
+          echo "ok, refused"
+
+      - name: version matches tag
+        # A chart whose version disagrees with the tag is how two artifacts
+        # claim the same release. Fail rather than publish a mismatch.
+        run: |
+          chart_version=$(helm show chart "$CHART_DIR" | awk '/^version:/ {print $2}')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$chart_version" != "$tag" ]; then
+            echo "::error::Chart.yaml version $chart_version does not match tag $tag"
+            echo "Bump version in $CHART_DIR/Chart.yaml."
+            exit 1
+          fi
+          echo "chart version $chart_version matches tag $tag"
+
+      - name: package
+        run: helm package "$CHART_DIR" --destination /tmp/charts
+
+      - name: login
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            helm registry login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: push
+        run: |
+          helm push /tmp/charts/kubelium-sensor-*.tgz \
+            "oci://${REGISTRY}/${{ github.repository_owner }}/charts"
+
+      - name: summary
+        run: |
+          {
+            echo "## Published chart"
+            echo
+            echo '```'
+            echo "helm install kubelium oci://${REGISTRY}/${{ github.repository_owner }}/charts/kubelium-sensor \\"
+            echo "  --version ${GITHUB_REF_NAME#v} \\"
+            echo "  --set identity.apiServerCIDR=<api-server-cidr> \\"
+            echo "  --set traceIngest.tls.secretName=<secret> \\"
+            echo "  --set config.export.push.tlsSecretName=<secret>"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

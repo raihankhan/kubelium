@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Every PR. Go checks gate every change; the UI checks run alongside but do not
+# block the Go job, so a Node toolchain problem never hides a Go failure.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# A superseded run on the same ref is cancelled; a new push replaces it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26.12"
+  NODE_VERSION: "22.21.1"
+
+jobs:
+  go:
+    name: go
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l ./cmd ./internal ./tests 2>/dev/null || true)
+          if [ -n "$out" ]; then
+            echo "::error::gofmt would change:"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        # -race is not optional: the aggregator, the identity cache and the
+        # subscriber fan-out are all concurrent, and a data race in an
+        # attribution path silently corrupts who-talked-to-whom.
+        run: go test -race -count=1 ./...
+
+      - name: verify-pins
+        # Fails the build on dependency drift. The BPF and gRPC surfaces are
+        # version-sensitive, and a silent bump is how a verifier rejection or a
+        # wire-format change reaches production unnoticed.
+        run: make verify-pins
+
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: helm lint
+        uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.16.3
+
+      - name: helm template
+        # Renders the chart so a template error fails here rather than at
+        # install time. The values are the minimum a real install needs.
+        run: |
+          helm lint deploy/helm/kubelium-sensor \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls
+          helm template test deploy/helm/kubelium-sensor \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls >/dev/null
+
+      - name: chart refuses insecure values
+        # The validators are guardrails; a guardrail nobody exercises is a
+        # comment. Each of these MUST fail to render.
+        run: |
+          fail_expected () {
+            if helm template test deploy/helm/kubelium-sensor "$@" >/dev/null 2>&1; then
+              echo "::error::expected the chart to refuse: $*"
+              exit 1
+            fi
+            echo "ok, refused: $*"
+          }
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set config.kubernetes.enabled=true
+          fail_expected --set traceIngest.tls.secretName=t
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.enabled=false
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set traceIngest.replicas=2
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set hostPID=false
+
+  ui:
+    name: ui
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        # The job default is ui/, which does not exist until this step has run.
+        working-directory: .
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
+
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: install
+        # npm ci installs exactly the locked tree, so the audited dependency
+        # set is the one that is tested and shipped.
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: build
+        run: npm run build
+
+      - name: audit
+        # Fails on HIGH or CRITICAL. Moderate advisories are reported by
+        # `npm audit` but do not block: several are in build-only transitive
+        # dependencies with no reachable path from the server.
+        run: npm audit --audit-level=high
+
+      - name: standalone server starts
+        # The image ships the standalone output with `sharp` and `typescript`
+        # excluded from the trace. An exclusion that broke a runtime import
+        # would produce an image that builds and then fails on startup, so the
+        # server is actually started here.
+        run: |
+          cp -r .next/static .next/standalone/.next/static
+          PORT=3199 HOSTNAME=127.0.0.1 node .next/standalone/server.js &
+          pid=$!
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3199/api/config >/dev/null 2>&1; then
+              echo "standalone server is serving"
+              kill "$pid"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::standalone server never became reachable"
+          kill "$pid" 2>/dev/null || true
+          exit 1
+
+  images:
+    name: images build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          # `user` is the account the image must run as, asserted below. The
+          # sensor is deliberately 0:0 -- loading BPF programs needs root on the
+          # kernels tested, and values.yaml documents it as the one unavoidable
+          # privilege -- so it cannot share the non-root gate the other four
+          # pass. Naming the expectation here rather than exempting the sensor
+          # keeps it under the same assertion: a regression that made a service
+          # root is still caught, and one that made the sensor drop root would
+          # fail too.
+          - { name: sensor, dockerfile: build/Dockerfile, go: true, user: "0:0" }
+          - { name: trace-ingest, dockerfile: build/Dockerfile.trace-ingest, go: true, user: "65532:65532" }
+          - { name: identity, dockerfile: build/Dockerfile.identity, go: true, user: "65532:65532" }
+          - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true, user: "65532:65532" }
+          - { name: ui, dockerfile: build/Dockerfile.ui, go: false, user: "65532:65532" }
+    steps:
+      # This repository uses Git's SHA-256 object format, so every commit is 64
+      # hex characters rather than 40 and actions/checkout cannot fetch it: it
+      # runs `git init` in the default SHA-1 format and then fetches the commit
+      # by raw SHA, and the server answers "couldn't find remote ref <sha>".
+      # GitHub advertises allow-tip-sha1-in-want but has no SHA-256 equivalent,
+      # so no retry, rerun or token scope changes it. Initialising with
+      # --object-format=sha256 and fetching by REF NAME needs no capability and
+      # works. For a pull_request event the ref is refs/pull/N/merge, so this
+      # still checks out the merge of head into base and a broken merge is still
+      # caught before review.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .git
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --local gc.auto 0
+          git remote add origin "https://github.com/${REPO}"
+          # The credential goes in an extraheader, as actions/checkout does,
+          # rather than in the remote URL where it would be written to
+          # .git/config in cleartext and echoed by any `git remote -v`.
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic ${basic}"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin \
+            "+${REF}:refs/remotes/origin/checkout"
+          git checkout -q -B checkout refs/remotes/origin/checkout
+          echo "checked out $(git rev-parse HEAD)"
+          echo "object format: $(git config --get extensions.objectformat)"
+
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.component.dockerfile }}
+          push: false
+          load: true
+          tags: kubelium/${{ matrix.component.name }}:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            NODE_VERSION=${{ env.NODE_VERSION }}
+
+      - name: trivy
+        # Scans the built image for OS and library vulnerabilities. CRITICAL and
+        # HIGH fail; the gate exists so a base-image CVE surfaces in a PR rather
+        # than after release.
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          # Pinned because the action's default (v0.65.0) now 404s: the git tag
+          # survives but the release assets were removed, so setup-trivy fails
+          # downloading the tarball and the scan is skipped rather than run.
+          # A scanner that silently does not scan is worse than no scanner.
+          version: v0.70.0
+          image-ref: kubelium/${{ matrix.component.name }}:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
+      - name: image size
+        run: |
+          size=$(docker image inspect kubelium/${{ matrix.component.name }}:ci --format '{{.Size}}')
+          echo "kubelium/${{ matrix.component.name }}: $((size / 1048576)) MB"
+          echo "### ${{ matrix.component.name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "image size: $((size / 1048576)) MB" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: runs as the expected user
+        # A regression that made a service image run as root would pass every
+        # other check here. The distroless nonroot variants set USER 65532; the
+        # sensor is expected to be root, for the reason given in the matrix.
+        #
+        # This step used to be named "non-root and read-only" but asserted
+        # neither for the sensor, and never asserted read-only at all: a root
+        # filesystem is read-only because the pod says so, not because the image
+        # does, so there is nothing in an image to inspect. The name claimed a
+        # guarantee the step did not provide.
+        run: |
+          user=$(docker image inspect kubelium/${{ matrix.component.name }}:ci --format '{{.Config.User}}')
+          want="${{ matrix.component.user }}"
+          if [ "$user" != "$want" ]; then
+            echo "::error::image runs as '$user', expected '$want'"
+            exit 1
+          fi
+          echo "ok, runs as $user"

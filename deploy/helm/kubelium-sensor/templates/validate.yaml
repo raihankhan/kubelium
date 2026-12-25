@@ -1,0 +1,8 @@
+{{/*
+Render the validation once, from a template that emits no resources.
+
+Including it from every template would run the checks repeatedly; putting it in
+one file that renders nothing runs them exactly once, and `helm template` still
+executes it, so a bad value fails before anything reaches the cluster.
+*/}}
+{{- include "kubelium.validate" . }}

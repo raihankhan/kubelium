@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Identity service image.
+#
+# The Go patch version is PINNED, not floating: `golang:1.26` resolves to
+# whatever 1.26.x is current at build time, so two builds of the same commit can
+# ship different standard libraries. Keep in sync with GO_VERSION in the Makefile.
+ARG GO_VERSION=1.26.12
+FROM golang:${GO_VERSION}-bookworm AS build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+ARG TARGETARCH
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath \
+      -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${DATE}" \
+      -o /out/identity ./cmd/identity
+
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+COPY --from=build /out/identity /usr/local/bin/identity
+USER 65532:65532
+EXPOSE 8080 9109
+ENTRYPOINT ["/usr/local/bin/identity"]
