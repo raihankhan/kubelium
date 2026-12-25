@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# TEMPORARY diagnostic. Delete after running.
+#
+# The repo uses the SHA-256 object format, so actions/checkout's default
+# fetch-by-SHA fails with "couldn't find remote ref <64-hex>". This probes
+# whether naming a ref explicitly avoids the SHA fetch entirely.
+
+name: sha256-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout by ref name
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+        continue-on-error: true
+        id: byref
+
+      - name: report
+        run: |
+          echo "git version: $(git version)"
+          echo "byref outcome: ${{ steps.byref.outcome }}"
+          echo "--- object format ---"
+          git config --get extensions.objectformat || echo "(none set)"
+          echo "--- HEAD ---"
+          git rev-parse HEAD 2>&1 || true
+          ls -la 2>&1 | head -20
+
+      - name: raw clone by branch
+        run: |
+          rm -rf probe
+          git init -q probe
+          cd probe
+          git remote add origin https://github.com/${{ github.repository }}
+          echo "--- fetch branch by name ---"
+          git -c protocol.version=2 fetch --depth=1 origin '+refs/heads/${{ github.ref_name }}:refs/remotes/origin/b' 2>&1 | tail -5
+          echo "--- result ---"
+          git log --oneline -1 refs/remotes/origin/b 2>&1 || echo "FETCH FAILED"
