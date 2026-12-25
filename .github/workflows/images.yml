@@ -178,12 +178,19 @@ jobs:
           REGISTRY: ghcr.io
           IMAGE_NAMESPACE: ${{ github.repository_owner }}
         run: |
+          # The tag is v0.1.0 but the image tag is 0.1.0: metadata-action's
+          # type=semver,pattern={{version}} drops the leading v. Verifying
+          # ":${GITHUB_REF_NAME}" would ask for a tag that was never pushed, so
+          # this job would fail on every release while every image built,
+          # scanned and signed successfully -- a red X that looks like a
+          # signing problem and is really a naming one.
+          version="${GITHUB_REF_NAME#v}"
           for c in sensor trace-ingest identity graph-api ui; do
-            echo "==> verifying $c"
+            echo "==> verifying $c:${version}"
             cosign verify \
               --certificate-identity-regexp="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/images.yml@.*" \
               --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-              "${REGISTRY}/${IMAGE_NAMESPACE}/${c}:${GITHUB_REF_NAME}" || {
+              "${REGISTRY}/${IMAGE_NAMESPACE}/${c}:${version}" || {
                 echo "::error::signature verification failed for $c"
                 exit 1
               }
