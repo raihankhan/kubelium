@@ -14,6 +14,42 @@ import (
 	"github.com/raihankhan/kubelium/internal/events"
 )
 
+// ChangeKind names what a Change carries.
+type ChangeKind string
+
+// Change kinds.
+const (
+	ChangePod           ChangeKind = "pod"
+	ChangeService       ChangeKind = "service"
+	ChangeEndpointSlice ChangeKind = "endpointslice"
+)
+
+// Change is one observed mutation of the Kubernetes cache.
+//
+// It carries the RESOLVED object rather than a delta, so a consumer can apply
+// it without having seen any prior frame. That is what makes a reconnect
+// survivable: a delta-only stream leaves a consumer that missed one frame
+// permanently wrong, with no way to detect it.
+type Change struct {
+	Kind    ChangeKind
+	Deleted bool
+	At      time.Time
+
+	Pod      *PodInfo
+	Service  *ServiceInfo
+	Endpoint *EndpointInfo
+}
+
+// ChangeObserver receives every cache mutation the watches produce.
+//
+// The enricher previously wrote the cache and returned, so the identity
+// service's change stream -- which existed, was bounded, and had tests -- had no
+// producer at all and could never emit a frame. An observer is the narrowest
+// fix that does not make the cache depend on the identity service.
+type ChangeObserver interface {
+	OnChange(Change)
+}
+
 // Enricher bridges the Kubernetes cache to the container resolver and to the
 // event identity model.
 //
@@ -25,6 +61,15 @@ type Enricher struct {
 	log    zerolog.Logger
 
 	nodeName string
+
+	// clusterWide is the explicit opt-in for a single cluster-wide Pod watch,
+	// used only by the identity service. The sensor never sets it: PLAN.md
+	// §10.1 forbids one full-cluster watch per node.
+	clusterWide bool
+
+	// observer, when set, is notified of every cache mutation. Nil for the
+	// sensor, which has no change-stream consumer.
+	observer ChangeObserver
 
 	// workloads resolves controller objects lazily, for owner-chain walking.
 	workloads *lazyWorkloadWatcher
@@ -51,6 +96,42 @@ func NewEnricher(cache *Cache, client Client, nodeName string, log zerolog.Logge
 	}
 }
 
+// NewClusterEnricher returns an Enricher that watches EVERY Pod in the cluster.
+//
+// This is for the identity service only: one deployment, one cluster-wide
+// watch. PLAN.md §10.1 forbids the same thing replicated per node, which is why
+// the sensor path refuses an empty node name and this constructor is separate
+// rather than an "empty means cluster-wide" convention.
+//
+// observer may be nil.
+func NewClusterEnricher(
+	cache *Cache, client Client, log zerolog.Logger, observer ChangeObserver,
+) *Enricher {
+	return &Enricher{
+		cache:       cache,
+		client:      client,
+		log:         log,
+		clusterWide: true,
+		observer:    observer,
+	}
+}
+
+// notify delivers a change to the observer.
+//
+// It is called with NO enricher lock held, and the observer must not block:
+// this runs on the watch goroutine, so a slow observer would stall every watch
+// behind it -- the same class of failure as the drop-on-full channel this
+// package already had to reason about.
+func (e *Enricher) notify(c Change) {
+	if e.observer == nil {
+		return
+	}
+	if c.At.IsZero() {
+		c.At = time.Now()
+	}
+	e.observer.OnChange(c)
+}
+
 // Start begins the node-scoped watches.
 //
 // A watch failure is logged and retried, never fatal: collection must continue
@@ -64,8 +145,9 @@ func (e *Enricher) Start(ctx context.Context) error {
 	// An empty node name would produce an UNSCOPED, cluster-wide Pod watch from
 	// every node, which PLAN.md §10.1 forbids and which also matches no Pod.
 	// Refuse rather than silently degrade.
-	if e.nodeName == "" {
-		return fmt.Errorf("node name is required: a cluster-wide Pod watch per node is not permitted")
+	if e.nodeName == "" && !e.clusterWide {
+		return fmt.Errorf(
+			"node name is required: a cluster-wide Pod watch per node is not permitted")
 	}
 
 	pods, err := e.client.Pods(ctx, e.nodeName)
@@ -134,11 +216,33 @@ func (e *Enricher) consumeServices(ctx context.Context, w ServiceWatcher, stop c
 			e.svcUpdates++
 			e.mu.Unlock()
 
+			// The Delete field was previously IGNORED entirely, so deleted
+			// Services and EndpointSlices accumulated in the cache forever and a
+			// recycled ClusterIP resolved to the old Service -- silently
+			// attributing traffic to an object that no longer exists.
 			switch {
 			case upd.Service != nil:
-				e.cache.UpsertService(*upd.Service)
+				if upd.Delete {
+					e.cache.DeleteService(upd.Service.Namespace, upd.Service.Name)
+				} else {
+					e.cache.UpsertService(*upd.Service)
+				}
+				// The change carries the cache's own post-mutation copy, not the
+				// watcher's: the cache stamps ObservedAt and Deleted, and a
+				// consumer that received the watcher's version would disagree with
+				// what a lookup returns.
+				if svc := e.cache.Service(upd.Service.Namespace, upd.Service.Name); svc != nil {
+					e.notify(Change{Kind: ChangeService, Deleted: upd.Delete, Service: svc})
+				}
 			case upd.Endpoint != nil:
-				e.cache.UpsertEndpointSlice(*upd.Endpoint)
+				if upd.Delete {
+					e.cache.DeleteEndpointSlice(upd.Endpoint.Namespace, upd.Endpoint.Name)
+				} else {
+					e.cache.UpsertEndpointSlice(*upd.Endpoint)
+				}
+				if ep := e.cache.EndpointSlice(upd.Endpoint.Namespace, upd.Endpoint.Name); ep != nil {
+					e.notify(Change{Kind: ChangeEndpointSlice, Deleted: upd.Delete, Endpoint: ep})
+				}
 			}
 		}
 	}
@@ -156,12 +260,33 @@ func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan stru
 	// re-evaluating this in the select would abandon updates.
 	updates := w.Updates()
 
+	// Sync is polled independently of the update stream.
+	//
+	// It was previously set only while handling an UPDATE, so a cluster with no
+	// Pods -- or a watch whose initial LIST produced no objects -- never
+	// reported synced, and /readyz stayed 503 forever. An empty cluster is a
+	// legitimate state, not a permanent failure, and a consumer that treats
+	// "never ready" as "still syncing" would wait on it indefinitely.
+	//
+	// Polling is still not sufficient on its own: a watch that closes its
+	// channel immediately -- which is what an empty initial LIST does -- returns
+	// from this function before the first tick. So sync is also observed once
+	// up front and once on every exit path.
+	e.observeSync(w)
+	defer e.observeSync(w)
+
+	syncTicker := time.NewTicker(time.Second)
+	defer syncTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-stop:
 			return
+
+		case <-syncTicker.C:
+			e.observeSync(w)
 
 		case upd, ok := <-updates:
 			if !ok {
@@ -180,15 +305,37 @@ func (e *Enricher) consumePods(ctx context.Context, w PodWatcher, stop chan stru
 				e.cache.UpsertPod(upd.Pod)
 			}
 
-			if w.HasSynced() {
-				e.mu.Lock()
-				e.resyncOK = true
-				e.lastSynced = time.Now()
-				e.mu.Unlock()
+			// A delete of a Pod the cache never held produces no Change: there is
+			// nothing to carry, and emitting an empty frame would tell a consumer
+			// to remove something it never had.
+			if pod, perr := e.cache.ResolveByPodUID(upd.Pod.UID); perr == nil && pod != nil {
+				cp := *pod
+				e.notify(Change{Kind: ChangePod, Deleted: upd.Delete, Pod: &cp})
 			}
 
+			e.observeSync(w)
 		}
 	}
+}
+
+// observeSync records that the informer has completed its initial LIST.
+//
+// It is called from the ticker as well as from the update path, so a cluster
+// with no Pods still reaches synced.
+func (e *Enricher) observeSync(w PodWatcher) {
+	if !w.HasSynced() {
+		return
+	}
+
+	e.mu.Lock()
+	// lastSynced is only advanced on the transition. It means "when did sync
+	// first complete", and re-stamping it every second would make it useless
+	// as a staleness signal.
+	if !e.resyncOK {
+		e.lastSynced = time.Now()
+		e.resyncOK = true
+	}
+	e.mu.Unlock()
 }
 
 // ContainerMetadata implements container.MetadataSource.

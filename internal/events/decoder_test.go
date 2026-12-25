@@ -5,6 +5,7 @@ package events
 import (
 	"encoding/binary"
 	"net"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -317,6 +318,44 @@ func TestTCPStateValidity(t *testing.T) {
 func TestEndpointString(t *testing.T) {
 	assert.Equal(t, "10.0.0.1:443", Endpoint{IP: net.ParseIP("10.0.0.1"), Port: 443}.String())
 	assert.Equal(t, ":0", Endpoint{}.String())
+}
+
+// TestEndpointStringBracketsIPv6 is a regression test for a bug found on a real
+// k3s cluster.
+//
+// A bare IPv6 address already contains colons, so emitting `addr:port` is
+// ambiguous. The downstream parser could not tell where the address ended and
+// passed the whole string through as the IP, producing nodes labelled
+// `2a00:::443` -- the port masquerading as part of the address.
+func TestEndpointStringBracketsIPv6(t *testing.T) {
+	cases := []struct {
+		ip   string
+		port uint16
+		want string
+	}{
+		{"2001:db8::1", 443, "[2001:db8::1]:443"},
+		{"::", 10238, "[::]:10238"},
+		{"2a00:1450:4001:80f::200e", 443, "[2a00:1450:4001:80f::200e]:443"},
+		// An IPv4-mapped IPv6 address is rendered as the IPv4 it really is.
+		{"::ffff:10.0.0.1", 8080, "10.0.0.1:8080"},
+	}
+
+	for _, c := range cases {
+		got := Endpoint{IP: net.ParseIP(c.ip), Port: c.port}.String()
+		assert.Equal(t, c.want, got, "ip=%s port=%d", c.ip, c.port)
+
+		// The contract that matters: a consumer must be able to split it back
+		// into the same address and the same port.
+		host, portStr, err := net.SplitHostPort(got)
+		require.NoError(t, err, "must be parseable by net.SplitHostPort: %s", got)
+
+		port, perr := strconv.ParseUint(portStr, 10, 16)
+		require.NoError(t, perr)
+		assert.Equal(t, c.port, uint16(port), "port round trip")
+
+		assert.True(t, net.ParseIP(c.ip).Equal(net.ParseIP(host)),
+			"address round trip changed it: %s -> %s", c.ip, host)
+	}
 }
 
 // TestUnspecifiedDestinationIsRealObservation pins a verified finding: a

@@ -6,6 +6,11 @@
 // connection ID and container ID are NEVER used as label values, because a
 // metric with an unbounded label set exhausts memory on a busy node
 // (PLAN.md §19).
+//
+// Node name and namespace are excluded for the same reason: a large cluster has
+// thousands of namespaces and hundreds of nodes, so a per-namespace label is an
+// unbounded label set wearing a disguise. TestMetricsCarryBoundedLabelsOnly
+// enforces the whole list against the registry.
 package health
 
 import (
@@ -33,6 +38,7 @@ type Metrics struct {
 	SocketCache      prometheus.Gauge
 	ProcessCache     prometheus.Gauge
 	FlowTable        prometheus.Gauge
+	FlowEvictions    prometheus.Counter
 	ExportFailures   prometheus.Counter
 	KernelCapability *prometheus.GaugeVec
 	Degraded         prometheus.Gauge
@@ -109,6 +115,22 @@ func NewMetrics() *Metrics {
 			Help: "Entries in the userspace flow table.",
 		}),
 
+		// Eviction is the one loss path that fires at the sensor's DESIGNED
+		// rate: at 1000 conn/s the default table fills in ~33s against a 60s
+		// idleTimeout, so flows are evicted before they can expire. Without
+		// this metric an operator watching /metrics sees a healthy sensor while
+		// connections are being dropped.
+		//
+		// A non-zero rate means flow.maximumEntries is too small for the
+		// connection rate. Evicted flows are still exported, marked
+		// truncated=true, so this is data degradation rather than loss.
+		FlowEvictions: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "kubelium_flow_evictions_total",
+			Help: "Flows evicted from the table before their lifecycle completed. " +
+				"Evicted flows are exported with truncated=true. A sustained rate " +
+				"means flow.maximumEntries is too small for the connection rate.",
+		}),
+
 		ExportFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "kubelium_export_failures_total",
 			Help: "Records that could not be exported.",
@@ -138,12 +160,85 @@ func NewMetrics() *Metrics {
 		m.SocketCache,
 		m.ProcessCache,
 		m.FlowTable,
+		m.FlowEvictions,
 		m.ExportFailures,
 		m.KernelCapability,
 		m.Degraded,
 	)
 
+	// Initialise every bounded label combination to zero.
+	//
+	// A CounterVec emits NOTHING for a label value it has never observed, so
+	// `kubelium_events_dropped_total{reason="reader_lost"}` was absent from
+	// /metrics entirely on a healthy sensor. That is the worst possible state
+	// for a loss counter: an operator scraping it sees no series, which reads as
+	// "this sensor does not report loss" rather than "no loss has occurred", and
+	// a dashboard built on the metric shows a gap instead of a zero. `absent()`
+	// cannot alert on it either, because the series was never there.
+	//
+	// The same reasoning applies to the other bounded vectors: a zero is a fact,
+	// and its absence is not. It is deliberately NOT applied to EventsTotal's
+	// type label — an event type that never occurs is not the same claim as a
+	// loss reason that never fired, and pre-creating every type would suggest
+	// the sensor was observing event types it does not attach.
+	for _, reason := range dropReasons {
+		m.EventsDropped.WithLabelValues(reason)
+	}
+	for _, outcome := range processResolveOutcomes {
+		m.ProcessResolves.WithLabelValues(outcome)
+	}
+	for _, outcome := range containerResolveOutcomes {
+		m.ContainerResolve.WithLabelValues(outcome)
+	}
+	for _, outcome := range k8sResolveOutcomes {
+		m.K8sResolves.WithLabelValues(outcome)
+	}
+
 	return m
+}
+
+// dropReasons are the bounded loss reasons on EventsDropped.
+//
+// The set is closed and enumerated here rather than inferred from call sites, so
+// a reason added in the agent and not listed here is caught by
+// TestEveryBoundedLabelIsInitialised rather than shipping as a series that
+// appears only after the first loss.
+var dropReasons = []string{
+	"reader_lost",
+	"decode_failure",
+	"unknown_type",
+	"map_update_failure",
+}
+
+// processResolveOutcomes are the outcomes on ProcessResolves.
+//
+// The three vectors have DIFFERENT outcome sets, and conflating them would
+// pre-create labels that no code path can ever produce — which is its own lie,
+// just in the other direction. Each list below is the set its own call sites
+// actually use.
+var processResolveOutcomes = []string{
+	"resolved",
+	"gone",
+	"pid_reuse",
+	"error",
+}
+
+// containerResolveOutcomes are the outcomes on ContainerResolve.
+//
+// `not_container` is an explicit outcome rather than a failure: a host process is
+// not a container, and it is the common case on any node running systemd units.
+var containerResolveOutcomes = []string{
+	"resolved",
+	"not_container",
+}
+
+// k8sResolveOutcomes are the outcomes on K8sResolves.
+//
+// `unresolved` means a container with no Pod identity — still a container, and
+// the record stays partial rather than being dropped.
+var k8sResolveOutcomes = []string{
+	"resolved",
+	"unresolved",
 }
 
 // Registry exposes the registry, for testing.

@@ -212,7 +212,7 @@ int BPF_PROG(kubelium_flw_udp_send_v6, struct sk_buff *skb, struct flowi6 *fl6,
 	__u16 dport = bpf_ntohs(BPF_CORE_READ(fl6, uli.ports.dport));
 
 	__u8 daddr[16] = {};
-	BPF_CORE_READ_INTO(daddr, fl6, daddr.in6_u.u6_addr8);
+	READ_IPV6(daddr, fl6, daddr);
 
 	if (dport == KUBELIUM_DNS_PORT) {
 		__u32 avail = 0;

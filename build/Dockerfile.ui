@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# UI image. See Dockerfile.identity for the version-pinning rationale.
+#
+# The build is deliberately split into three stages so that a source change
+# does not invalidate the dependency layer: `npm ci` is the slow step and it
+# depends only on the lockfile, which changes rarely.
+
+ARG NODE_VERSION=22.21.1
+
+# ── deps ────────────────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim AS deps
+
+WORKDIR /app
+
+# Only the manifests, so this layer is reused unless the dependency set changes.
+COPY ui/package.json ui/package-lock.json ./
+
+# `npm ci` installs exactly the locked tree. `npm install` would resolve ranges
+# afresh and could silently produce a different tree than the one that was
+# audited, which would make the committed lockfile a lie.
+RUN npm ci --no-audit --no-fund
+
+# ── build ───────────────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim AS build
+
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY ui/ ./
+
+ENV NEXT_TELEMETRY_DISABLED=1
+
+# Next.js reads the trace root from the filesystem, so the build must see only
+# this directory. `outputFileTracingRoot` is pinned in next.config.ts to the
+# same effect, and both are needed: the flag covers the common case, the
+# isolated context covers a parent directory that happens to carry a lockfile.
+RUN npm run build
+
+# ── runtime ─────────────────────────────────────────────────────────────────
+# static-debian12 rather than a Node base image: it has no shell and no package
+# manager, so there is nothing for an attacker to pivot with, and the image is
+# a fraction of node:slim. Node itself is the only runtime dependency and the
+# standalone output's own server.js needs nothing else.
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS runtime
+
+WORKDIR /app
+
+# Standalone output is the traced server plus only the modules it actually
+# imports -- 38 MB instead of a full node_modules. `.next/static` is NOT inside
+# it and must be copied separately, or every asset 404s at runtime.
+COPY --from=build --chown=65532:65532 /app/.next/standalone ./
+COPY --from=build --chown=65532:65532 /app/.next/static ./.next/static
+
+# `public/` is the third thing standalone does not include, and it is easy to
+# miss because a build with no static assets gives no hint that anything is
+# absent: the page renders perfectly and only the images are blank. Measured on
+# a live cluster, 32 of 32 icon elements reported naturalWidth 0 while the rest
+# of the UI worked.
+COPY --from=build --chown=65532:65532 /app/public ./public
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+# Next.js standalone binds 0.0.0.0 by default but only when HOSTNAME says so;
+# leaving it unset makes the server listen on localhost inside the container,
+# which is unreachable from the Service.
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+
+USER 65532:65532
+EXPOSE 3000
+
+# No HEALTHCHECK: distroless has no shell, so a `CMD-SHELL` healthcheck cannot
+# run. The probe belongs in the chart as an httpGet against /api/config, which
+# is served by the app itself.
+CMD ["server.js"]

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -43,6 +44,19 @@ traffic, or enforces policy.`,
 			metricsAddr = ":9108"
 		}
 
+		// Bound the Go heap before any allocation happens. GOMEMLIMIT makes the
+		// process's footprint an explicit ceiling rather than a function of GC
+		// timing: without it, a growth regression surfaces as an OOM kill
+		// instead of as collector pressure. An explicit GOMEMLIMIT in the
+		// environment wins, so an operator can override without a config change.
+		if cfg.Runtime.MemoryLimitMB > 0 && os.Getenv("GOMEMLIMIT") == "" {
+			limit := cfg.Runtime.MemoryLimitMB << 20
+			debug.SetMemoryLimit(int64(limit))
+			log.Info().
+				Int("memoryLimitMB", cfg.Runtime.MemoryLimitMB).
+				Msg("go runtime memory limit set")
+		}
+
 		// Capability probing happens BEFORE anything is loaded, so a degraded
 		// node is reported clearly instead of failing mid-attach.
 		caps := bpf.Probe(cfg.Paths.BTF)
@@ -60,49 +74,55 @@ traffic, or enforces policy.`,
 			return fmt.Errorf("cannot start: BTF unavailable (%s)", caps.BTFReason)
 		}
 
+		// Resolve the node name UNCONDITIONALLY, before the Kubernetes branch.
+		//
+		// It used to be resolved only inside `if cfg.Kubernetes.Enabled`, so
+		// with attribution disabled every record carried an EMPTY nodeName and
+		// a downstream consumer could not tell which node produced it. That is a
+		// silent failure: the sensor looks healthy while its output is
+		// unattributable.
+		//
+		// An unresolvable node name is now a hard failure rather than a warning.
+		// A crashloop is loud and gets fixed; unattributable records are quiet
+		// and get shipped.
+		if cfg.Agent.NodeName == "" {
+			cfg.Agent.NodeName = os.Getenv("NODE_NAME")
+		}
+		if cfg.Agent.NodeName == "" {
+			return fmt.Errorf(
+				"no node name: set agent.nodeName in the config or the NODE_NAME " +
+					"environment variable. Records without a node name cannot be " +
+					"attributed to a node, and a downstream consumer would " +
+					"silently merge every node together")
+		}
+
 		// The Kubernetes client is built here, not inside the agent, so an API
 		// configuration failure degrades attribution instead of preventing the
 		// sensor from collecting from the kernel (PLAN.md §23).
 		var k8sClient kubernetes.Client
 		if cfg.Kubernetes.Enabled {
-			nodeName := cfg.Agent.NodeName
-			if nodeName == "" {
-				nodeName = os.Getenv("NODE_NAME")
-			}
-			if nodeName == "" {
-				log.Warn().Msg("no node name configured; kubernetes attribution disabled")
+			client, cerr := kubernetes.NewClient(kubernetes.ClientOptions{
+				Kubeconfig: cfg.Kubernetes.Kubeconfig,
+				NodeName:   cfg.Agent.NodeName,
+			})
+			if cerr != nil {
+				log.Warn().Err(cerr).Msg("kubernetes client unavailable; attribution degraded")
 			} else {
-				// Write the resolved value back into the config.
-				//
-				// Without this, the enricher is constructed with an EMPTY node
-				// name, which makes the Pod watch UNSCOPED: it would watch every
-				// Pod in the cluster from every node, exactly what PLAN.md
-				// §10.1 forbids, and attribution would silently produce nothing
-				// because no Pod matches an empty node name.
-				cfg.Agent.NodeName = nodeName
-				client, cerr := kubernetes.NewClient(kubernetes.ClientOptions{
-					Kubeconfig: cfg.Kubernetes.Kubeconfig,
-					NodeName:   nodeName,
-				})
-				if cerr != nil {
-					log.Warn().Err(cerr).Msg("kubernetes client unavailable; attribution degraded")
-				} else {
-					k8sClient = client
+				k8sClient = client
 
-					// The server version is reported, never used as a gate: an
-					// out-of-range version is a warning, and collection continues.
-					vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
-					if v, verr := client.ServerVersion(vctx); verr == nil {
-						if kubernetes.VersionInRange(v) {
-							log.Info().Str("serverVersion", v).Msg("kubernetes api detected")
-						} else {
-							log.Warn().Str("serverVersion", v).
-								Str("supported", kubernetes.SupportedVersionRange).
-								Msg("kubernetes version outside tested range; continuing")
-						}
+				// The server version is reported, never used as a gate: an
+				// out-of-range version is a warning, and collection continues.
+				vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if v, verr := client.ServerVersion(vctx); verr == nil {
+					if kubernetes.VersionInRange(v) {
+						log.Info().Str("serverVersion", v).Msg("kubernetes api detected")
+					} else {
+						log.Warn().Str("serverVersion", v).
+							Str("supported", kubernetes.SupportedVersionRange).
+							Msg("kubernetes version outside tested range; continuing")
 					}
-					vcancel()
 				}
+				vcancel()
 			}
 		}
 

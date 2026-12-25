@@ -124,6 +124,21 @@ func ParseCgroupPath(raw string) Identity {
 
 	if m := qosRe.FindStringSubmatch(path); m != nil {
 		id.QoS = strings.ToLower(m[1])
+	} else if id.IsContainer && id.PodUID != "" {
+		// The QoS class appears in the cgroup path only for BestEffort and
+		// Burstable Pods. A Guaranteed Pod gets no slice at all, so an empty
+		// value here would silently mean "unknown" for the entire Guaranteed
+		// class -- which is frequently the largest one, since anything with
+		// requests == limits lands in it.
+		//
+		// For a container whose Pod UID was parsed from a kubepods path, the
+		// absence of a QoS slice IS the Guaranteed signal. This is inference
+		// from a negative, so it is scoped as tightly as possible: a container
+		// path with a Pod UID and no QoS segment. A non-kubepods path yields
+		// empty rather than a guess.
+		if strings.Contains(path, "kubepods") {
+			id.QoS = "guaranteed"
+		}
 	}
 
 	// A host process under systemd: derive the unit so host activity can be

@@ -29,16 +29,25 @@ const (
 	ProgUDPSend   = "kubelium_flw_udp_send"
 	ProgUDPSendV6 = "kubelium_flw_udp_send_v6"
 
-	// ProgAccept is the fexit program, valid only on kernels where
-	// inet_csk_accept takes struct proto_accept_arg (6.12+).
+	// Two mutually exclusive accept programs, one per build. Which one compiles
+	// is decided by KUBELIUM_HAVE_PROTO_ACCEPT_ARG from the target kernel's BTF,
+	// so only one is ever present in the object and attaching both is
+	// impossible.
 	//
-	// No fallback variant is shipped. A pre-6.12 fexit program would need an
-	// argument list that could not be verified here, and a wrong signature fails
-	// the ENTIRE object load rather than degrading. kretprobe needs an
-	// architecture-specific pt_regs field, which a single vmlinux.h cannot
-	// satisfy. security_socket_accept was tested and rejected because
-	// newsock->sk is NULL at that point. See bpf/accept.h.
-	ProgAccept = "kubelium_flw_accept"
+	// The legacy variant exists because the sensor was otherwise blind to
+	// inbound connections on every pre-6.12 kernel, which is most of them. No
+	// accept hook means every flow reads as outbound or unknown, and an inbound
+	// connection from the public internet — the finding this surface exists to
+	// surface — is indistinguishable from an outbound one. Measured on a live
+	// k3s node: 244 outbound flows, 0 inbound, while the node was serving SSH
+	// from the internet.
+	//
+	// It was not shipped earlier because its signature could not be verified
+	// then, and a wrong signature fails the ENTIRE object load rather than
+	// degrading. It now can be verified: read from the BTF of a running 5.15
+	// kernel. See bpf/accept.h.
+	ProgAccept       = "kubelium_flw_accept"
+	ProgAcceptLegacy = "kubelium_flw_accept_legacy"
 )
 
 // Map names as they appear in the compiled object.
@@ -148,22 +157,30 @@ func Load(opts LoadOptions) (*Loader, error) {
 
 	// SELECTIVE PROGRAM LOADING.
 	//
-	// The accept program is only valid where inet_csk_accept takes
-	// struct proto_accept_arg. On an older kernel its argument list does not
-	// match, and loading it fails the ENTIRE object: libbpf aborts with
-	// "func 'inet_csk_accept' doesn't have 4-th argument" and NOTHING attaches,
-	// including the programs that were perfectly fine.
+	// An accept program whose argument list does not match the running kernel
+	// fails the ENTIRE object: libbpf aborts with "func 'inet_csk_accept' doesn't
+	// have 4-th argument" and NOTHING attaches, including the programs that were
+	// perfectly fine.
 	//
-	// So the program is excluded from the spec before NewCollection whenever the
-	// BTF probe says the signature does not match. Excluding it degrades one
-	// feature; including it would disable the whole sensor.
+	// So whichever accept program does not belong is excluded from the spec
+	// before NewCollection. Only one is compiled per build, so in practice this
+	// is a belt-and-braces check against a build/runtime mismatch — for example
+	// a binary built against a 6.12 vmlinux.h and run on 5.15. Excluding it
+	// degrades one feature; including it would disable the whole sensor.
 	filtered := &ebpf.CollectionSpec{
 		Maps:     spec.Maps,
 		Programs: make(map[string]*ebpf.ProgramSpec, len(spec.Programs)),
 	}
 	for name, p := range spec.Programs {
-		if name == ProgAccept && !caps.AcceptProtoArg {
-			continue
+		switch name {
+		case ProgAccept:
+			if !caps.AcceptProtoArg {
+				continue
+			}
+		case ProgAcceptLegacy:
+			if caps.AcceptProtoArg {
+				continue
+			}
 		}
 		filtered.Programs[name] = p
 	}
@@ -267,10 +284,17 @@ func (l *Loader) attachAll() {
 		{
 			name: ProgAccept, target: "inet_csk_accept", mode: AttachFExit,
 			enabled: l.cfg.TCP.Accept,
-			// Requires the 6.12+ signature. On an older kernel the program was
+			// Requires the 6.12+ signature. On an older kernel this program was
 			// excluded from the collection, so attaching it must not be
 			// attempted; the capability gate prevents that.
 			needed: func(c Capabilities) bool { return c.TCPAccept && c.AcceptProtoArg },
+		},
+		{
+			name: ProgAcceptLegacy, target: "inet_csk_accept", mode: AttachFExit,
+			enabled: l.cfg.TCP.Accept,
+			// The pre-6.12 signature. Excluded from the collection on 6.12+, for
+			// the mirror reason above.
+			needed: func(c Capabilities) bool { return c.TCPAccept && !c.AcceptProtoArg },
 		},
 		{
 			name: ProgState, target: "inet_sock_set_state", mode: AttachTPBTF,

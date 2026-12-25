@@ -5,6 +5,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"github.com/rs/zerolog"
 	"strings"
 	"sync"
 	"time"
@@ -27,16 +28,46 @@ type ClientOptions struct {
 	// NodeName scopes the Pod watch. Required: an unscoped watch would put one
 	// full-cluster watch per node on the API server (PLAN.md §10.1).
 	NodeName string
-	// ResyncPeriod is the informer resync interval. Zero disables periodic
-	// resync; the watch itself still delivers updates.
+	// ResyncPeriod is the informer resync interval.
+	//
+	// Zero now selects DefaultResyncPeriod rather than disabling resync. With
+	// resync disabled the drop-on-full-channel policy had no recovery path: a
+	// dropped DELETE left a permanently wrong mapping until a watch reconnect.
+	// The comment claiming "the resync will re-deliver" was therefore false
+	// whenever this was zero, which it always was -- no caller set it.
 	ResyncPeriod time.Duration
+
+	// Logger receives watch diagnostics. A zero value is replaced with a
+	// no-op logger.
+	Logger zerolog.Logger
+
+	// ClusterWide opts into a single cluster-wide Pod watch, for the identity
+	// service.
+	//
+	// It is an EXPLICIT opt-in rather than "empty node name means cluster-wide",
+	// because the sensor's guard against an unscoped watch is load-bearing:
+	// PLAN.md §10.1 forbids one full-cluster Pod watch per node, and that is
+	// what an empty node name would silently create on a DaemonSet. An explicit
+	// flag keeps the sensor refusing by default while allowing the one
+	// deployment that legitimately watches the whole cluster.
+	//
+	// NodeName and ClusterWide are mutually exclusive: setting both is a
+	// configuration error, not a precedence question.
+	ClusterWide bool
 }
+
+// DefaultResyncPeriod bounds how long a dropped update can go uncorrected.
+const DefaultResyncPeriod = 5 * time.Minute
 
 // clientsetClient implements Client with client-go.
 type clientsetClient struct {
 	cs       kubernetes.Interface
 	nodeName string
 	resync   time.Duration
+	log      zerolog.Logger
+
+	// clusterWide mirrors ClientOptions.ClusterWide.
+	clusterWide bool
 
 	// workloads is the lazy controller resolver, created on first use.
 	workloads *workloadGetter
@@ -51,8 +82,15 @@ type clientsetClient struct {
 // The Pod watch is NODE-SCOPED via a fieldSelector on spec.nodeName, which is
 // the whole point: a DaemonSet replica must not watch every Pod in the cluster.
 func NewClient(opts ClientOptions) (Client, error) {
-	if opts.NodeName == "" {
-		return nil, fmt.Errorf("NodeName is required: a per-node full-cluster Pod watch is not permitted")
+	if opts.NodeName == "" && !opts.ClusterWide {
+		return nil, fmt.Errorf(
+			"NodeName is required: a per-node full-cluster Pod watch is not permitted " +
+				"(set ClusterWide only for a single cluster-scoped deployment)")
+	}
+	if opts.NodeName != "" && opts.ClusterWide {
+		return nil, fmt.Errorf(
+			"NodeName and ClusterWide are mutually exclusive: a node-scoped watch " +
+				"and a cluster-wide watch are different deployments")
 	}
 
 	var (
@@ -79,10 +117,22 @@ func NewClient(opts ClientOptions) (Client, error) {
 		return nil, fmt.Errorf("build clientset: %w", err)
 	}
 
+	resync := opts.ResyncPeriod
+	if resync <= 0 {
+		resync = DefaultResyncPeriod
+	}
+
+	log := opts.Logger
+	if log.GetLevel() == zerolog.Disabled {
+		log = zerolog.Nop()
+	}
+
 	return &clientsetClient{
-		cs:       cs,
-		nodeName: opts.NodeName,
-		resync:   opts.ResyncPeriod,
+		cs:          cs,
+		nodeName:    opts.NodeName,
+		resync:      resync,
+		log:         log,
+		clusterWide: opts.ClusterWide,
 	}, nil
 }
 
@@ -103,13 +153,25 @@ func (c *clientsetClient) Pods(ctx context.Context, nodeName string) (PodWatcher
 	if nodeName == "" {
 		nodeName = c.nodeName
 	}
-	if nodeName == "" {
-		return nil, fmt.Errorf("node name is required for a node-scoped Pod watch")
-	}
 
-	// fieldSelector on spec.nodeName is what makes this watch node-scoped.
-	// Without it the sensor would watch every Pod in the cluster.
-	selector := NodeScopedSelector(nodeName)
+	// A node-scoped watch MUST carry the fieldSelector; a cluster-wide one must
+	// NOT. Both directions matter: omitting it on a DaemonSet would watch every
+	// Pod from every node, and adding it here would make the identity service
+	// watch only one node's Pods and resolve nothing else.
+	var selector string
+	switch {
+	case c.clusterWide:
+		// Deliberately no fieldSelector: this is the single cluster-wide watch.
+		if nodeName != "" {
+			return nil, fmt.Errorf(
+				"cluster-wide client cannot start a node-scoped Pod watch for %q", nodeName)
+		}
+	default:
+		if nodeName == "" {
+			return nil, fmt.Errorf("node name is required for a node-scoped Pod watch")
+		}
+		selector = NodeScopedSelector(nodeName)
+	}
 
 	lw := &cache.ListWatch{
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -122,12 +184,28 @@ func (c *clientsetClient) Pods(ctx context.Context, nodeName string) (PodWatcher
 		},
 	}
 
-	w := &podWatcher{updates: make(chan PodUpdate, 128)}
+	w := &podWatcher{updates: make(chan PodUpdate, 128), log: c.log}
 
 	// A SharedIndexInformer gives list-then-watch semantics with reconnect and
 	// resync handled by client-go, which is what keeps collection running across
 	// a temporary API server outage (PLAN.md §23).
 	informer := cache.NewSharedIndexInformer(lw, &corev1.Pod{}, c.resync, cache.Indexers{})
+
+	// Surface watch failures. Err() was declared on the interface but never
+	// written, so Stats().WatchErrors was permanently 0 -- a counter
+	// structurally incapable of firing reads as "no errors" and is worse than
+	// no counter at all.
+	//
+	// Without SetWatchErrorHandler, client-go retries silently and logs to
+	// klog, which the sensor never sees.
+	_ = informer.SetWatchErrorHandler(func(_ *cache.Reflector, err error) {
+		w.mu.Lock()
+		if w.err == nil {
+			w.err = err
+		}
+		w.mu.Unlock()
+		w.log.Warn().Err(err).Msg("pod watch error; client-go will retry")
+	})
 
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
@@ -219,6 +297,7 @@ type podWatcher struct {
 	updates  chan PodUpdate
 	informer cache.SharedIndexInformer
 	stop     chan struct{}
+	log      zerolog.Logger
 
 	mu     sync.Mutex
 	err    error

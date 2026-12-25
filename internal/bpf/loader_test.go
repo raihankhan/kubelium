@@ -3,6 +3,10 @@
 package bpf
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -168,4 +172,71 @@ func TestCounterNamesAreStable(t *testing.T) {
 func TestConfigABIVersionMatchesKernel(t *testing.T) {
 	assert.Equal(t, uint32(1), ConfigABIValue,
 		"ConfigABIValue must equal KUBELIUM_ABI_VERSION in bpf/common.h")
+}
+
+// TestExactlyOneAcceptProgramCompiles pins the mutually exclusive accept pair.
+//
+// Two accept programs exist — the 6.12+ signature and the pre-6.12 one — and
+// only ONE may be compiled into any given object. Which one is decided at
+// generate time by whether the target's vmlinux.h declares struct
+// proto_accept_arg, because on an older kernel the newer argument list cannot be
+// written at all and the whole object fails to build.
+//
+// This is worth a test rather than a comment because the failure is silent and
+// total. If both ever compiled in, libbpf would abort on the one that does not
+// match the running kernel with "func 'inet_csk_accept' doesn't have 4-th
+// argument", and NOTHING would attach — not just the accept hook. The loader
+// excludes the wrong one as a belt-and-braces measure, but the object itself
+// must not offer both.
+func TestExactlyOneAcceptProgramCompiles(t *testing.T) {
+	spec, err := loadSpecForTest(t)
+	require.NoError(t, err)
+
+	_, hasNew := spec.Programs[ProgAccept]
+	_, hasLegacy := spec.Programs[ProgAcceptLegacy]
+
+	require.NotEqual(t, hasNew, hasLegacy,
+		"exactly one of %q and %q must be in the compiled object (new=%v legacy=%v); "+
+			"both would make libbpf abort on the one that does not match the running "+
+			"kernel, disabling the entire sensor rather than one hook",
+		ProgAccept, ProgAcceptLegacy, hasNew, hasLegacy)
+
+	t.Logf("compiled accept program: new=%v legacy=%v", hasNew, hasLegacy)
+}
+
+// TestAcceptProgramSetMatchesKernelCapability checks the selection is coherent
+// with the capability probe.
+//
+// The loader filters the spec by caps.AcceptProtoArg, so a build that compiled
+// the wrong variant still runs — it just loses the accept hook, and every
+// inbound flow then reads as outbound or unknown. That degradation is invisible
+// unless something says so, which is what this test is for: it fails at build
+// time instead of leaving a sensor that quietly cannot see inbound traffic.
+func TestAcceptProgramSetMatchesKernelCapability(t *testing.T) {
+	spec, err := loadSpecForTest(t)
+	require.NoError(t, err)
+
+	_, hasNew := spec.Programs[ProgAccept]
+	_, hasLegacy := spec.Programs[ProgAcceptLegacy]
+
+	// The object is built from bpf/headers/vmlinux_<arch>.h, and the same
+	// grep the generator uses decides the variant. Reading it here means a
+	// header refresh that changes the answer without a regenerate is caught.
+	arch := runtime.GOARCH
+	hdr := filepath.Join("..", "..", "bpf", "headers", "vmlinux_"+arch+".h")
+	body, err := os.ReadFile(hdr)
+	if err != nil {
+		t.Skipf("vmlinux header for %s not present: %v", arch, err)
+	}
+
+	kernelHasProtoAcceptArg := strings.Contains(string(body), "struct proto_accept_arg {")
+
+	if kernelHasProtoAcceptArg && !hasNew {
+		t.Errorf("header %s declares struct proto_accept_arg but the object compiled "+
+			"the legacy accept program; run make generate", hdr)
+	}
+	if !kernelHasProtoAcceptArg && !hasLegacy {
+		t.Errorf("header %s does not declare struct proto_accept_arg but the object "+
+			"did not compile the legacy accept program; run make generate", hdr)
+	}
 }

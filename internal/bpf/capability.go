@@ -178,13 +178,17 @@ func Probe(btfPath string) Capabilities {
 	c.TCPState = base && c.SocketCookieTracing
 	c.ProcessLifecycle = base
 
-	// TCP accept additionally requires the 6.12+ inet_csk_accept signature.
+	// TCP accept requires socket-cookie tracing, and one of two programs
+	// depending on the inet_csk_accept signature. Both are compiled per build
+	// from the target kernel's BTF, so the kernel does not have to be 6.12+ for
+	// this to be available.
 	//
-	// On an older kernel no accept program can be compiled or loaded, so
-	// reporting it as available would make the sensor claim health while
-	// silently missing every inbound connection. The reason is recorded so the
-	// gap is explicit rather than hidden (PLAN.md §27.11).
-	c.TCPAccept = base && c.SocketCookieTracing && c.AcceptProtoArg
+	// It previously required the 6.12+ signature, which made the sensor blind
+	// to inbound connections on every older kernel. Reporting it as available
+	// there would have claimed health while silently missing every inbound
+	// connection, which is why it was gated; the gate is now unnecessary rather
+	// than removed.
+	c.TCPAccept = base && c.SocketCookieTracing
 
 	c.UDP = base && c.SocketCookieTracing
 	c.DNS = base
@@ -193,13 +197,7 @@ func Probe(btfPath string) Capabilities {
 		c.DegradedReasons = append(c.DegradedReasons, "tcp.connect unavailable")
 	}
 	if !c.TCPAccept {
-		if c.BTFAvailable && !c.AcceptProtoArg {
-			c.DegradedReasons = append(c.DegradedReasons,
-				"tcp.accept unavailable: kernel lacks struct proto_accept_arg "+
-					"(inet_csk_accept uses the pre-6.12 signature; no accept program is shipped)")
-		} else {
-			c.DegradedReasons = append(c.DegradedReasons, "tcp.accept unavailable")
-		}
+		c.DegradedReasons = append(c.DegradedReasons, "tcp.accept unavailable")
 	}
 	if !c.TCPState {
 		c.DegradedReasons = append(c.DegradedReasons, "tcp.lifecycle unavailable")

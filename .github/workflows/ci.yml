@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Every PR. Go checks gate every change; the UI checks run alongside but do not
+# block the Go job, so a Node toolchain problem never hides a Go failure.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# A superseded run on the same ref is cancelled; a new push replaces it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26.12"
+  NODE_VERSION: "22.21.1"
+
+jobs:
+  go:
+    name: go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l ./cmd ./internal ./tests 2>/dev/null || true)
+          if [ -n "$out" ]; then
+            echo "::error::gofmt would change:"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        # -race is not optional: the aggregator, the identity cache and the
+        # subscriber fan-out are all concurrent, and a data race in an
+        # attribution path silently corrupts who-talked-to-whom.
+        run: go test -race -count=1 ./...
+
+      - name: verify-pins
+        # Fails the build on dependency drift. The BPF and gRPC surfaces are
+        # version-sensitive, and a silent bump is how a verifier rejection or a
+        # wire-format change reaches production unnoticed.
+        run: make verify-pins
+
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: helm lint
+        uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.16.3
+
+      - name: helm template
+        # Renders the chart so a template error fails here rather than at
+        # install time. The values are the minimum a real install needs.
+        run: |
+          helm lint deploy/helm/kubelium-sensor \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls
+          helm template test deploy/helm/kubelium-sensor \
+            --set identity.apiServerCIDR=10.96.0.1/32 \
+            --set traceIngest.tls.secretName=kubelium-ingest-tls >/dev/null
+
+      - name: chart refuses insecure values
+        # The validators are guardrails; a guardrail nobody exercises is a
+        # comment. Each of these MUST fail to render.
+        run: |
+          fail_expected () {
+            if helm template test deploy/helm/kubelium-sensor "$@" >/dev/null 2>&1; then
+              echo "::error::expected the chart to refuse: $*"
+              exit 1
+            fi
+            echo "ok, refused: $*"
+          }
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set config.kubernetes.enabled=true
+          fail_expected --set traceIngest.tls.secretName=t
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.enabled=false
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set traceIngest.replicas=2
+          fail_expected --set identity.apiServerCIDR=10.96.0.1/32 --set traceIngest.tls.secretName=t --set hostPID=false
+
+  ui:
+    name: ui
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: install
+        # npm ci installs exactly the locked tree, so the audited dependency
+        # set is the one that is tested and shipped.
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: build
+        run: npm run build
+
+      - name: audit
+        # Fails on HIGH or CRITICAL. Moderate advisories are reported by
+        # `npm audit` but do not block: several are in build-only transitive
+        # dependencies with no reachable path from the server.
+        run: npm audit --audit-level=high
+
+      - name: standalone server starts
+        # The image ships the standalone output with `sharp` and `typescript`
+        # excluded from the trace. An exclusion that broke a runtime import
+        # would produce an image that builds and then fails on startup, so the
+        # server is actually started here.
+        run: |
+          cp -r .next/static .next/standalone/.next/static
+          PORT=3199 HOSTNAME=127.0.0.1 node .next/standalone/server.js &
+          pid=$!
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3199/api/config >/dev/null 2>&1; then
+              echo "standalone server is serving"
+              kill "$pid"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::standalone server never became reachable"
+          kill "$pid" 2>/dev/null || true
+          exit 1
+
+  images:
+    name: images build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - { name: sensor, dockerfile: build/Dockerfile, go: true }
+          - { name: trace-ingest, dockerfile: build/Dockerfile.trace-ingest, go: true }
+          - { name: identity, dockerfile: build/Dockerfile.identity, go: true }
+          - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true }
+          - { name: ui, dockerfile: build/Dockerfile.ui, go: false }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.component.dockerfile }}
+          push: false
+          load: true
+          tags: kubelium/${{ matrix.component.name }}:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            NODE_VERSION=${{ env.NODE_VERSION }}
+
+      - name: trivy
+        # Scans the built image for OS and library vulnerabilities. CRITICAL and
+        # HIGH fail; the gate exists so a base-image CVE surfaces in a PR rather
+        # than after release.
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          image-ref: kubelium/${{ matrix.component.name }}:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
+      - name: image size
+        run: |
+          size=$(docker image inspect kubelium/${{ matrix.component.name }}:ci --format '{{.Size}}')
+          echo "kubelium/${{ matrix.component.name }}: $((size / 1048576)) MB"
+          echo "### ${{ matrix.component.name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "image size: $((size / 1048576)) MB" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: non-root and read-only
+        # A regression that made the image run as root would pass every other
+        # check here. The distroless nonroot variants set USER 65532.
+        run: |
+          user=$(docker image inspect kubelium/${{ matrix.component.name }}:ci --format '{{.Config.User}}')
+          if [ "$user" != "65532:65532" ] && [ "$user" != "nonroot" ]; then
+            echo "::error::image runs as '$user', expected 65532:65532"
+            exit 1
+          fi
+          echo "ok, runs as $user"

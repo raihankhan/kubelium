@@ -116,8 +116,8 @@ int BPF_PROG(kubelium_flw_state, struct sock *sk, int oldstate, int newstate)
 		__builtin_memcpy(saddr, &s, sizeof(s));
 		__builtin_memcpy(daddr, &d, sizeof(d));
 	} else {
-		BPF_CORE_READ_INTO(saddr, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
-		BPF_CORE_READ_INTO(daddr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+		READ_IPV6(saddr, sk, __sk_common.skc_v6_rcv_saddr);
+		READ_IPV6(daddr, sk, __sk_common.skc_v6_daddr);
 	}
 
 	/*

@@ -71,19 +71,20 @@ type kubeliumKubeliumSockCtx struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	kubeliumMapActiveSockets           = "active_sockets"
-	kubeliumMapAgentConfig             = "agent_config"
-	kubeliumMapAgentCounters           = "agent_counters"
-	kubeliumMapEvents                  = "events"
-	kubeliumMapProcessState            = "process_state"
-	kubeliumProgKubeliumFlwConnectV4   = "kubelium_flw_connect_v4"
-	kubeliumProgKubeliumFlwConnectV6   = "kubelium_flw_connect_v6"
-	kubeliumProgKubeliumFlwProcessExec = "kubelium_flw_process_exec"
-	kubeliumProgKubeliumFlwProcessExit = "kubelium_flw_process_exit"
-	kubeliumProgKubeliumFlwProcessFork = "kubelium_flw_process_fork"
-	kubeliumProgKubeliumFlwState       = "kubelium_flw_state"
-	kubeliumProgKubeliumFlwUdpSend     = "kubelium_flw_udp_send"
-	kubeliumProgKubeliumFlwUdpSendV6   = "kubelium_flw_udp_send_v6"
+	kubeliumMapActiveSockets            = "active_sockets"
+	kubeliumMapAgentConfig              = "agent_config"
+	kubeliumMapAgentCounters            = "agent_counters"
+	kubeliumMapEvents                   = "events"
+	kubeliumMapProcessState             = "process_state"
+	kubeliumProgKubeliumFlwAcceptLegacy = "kubelium_flw_accept_legacy"
+	kubeliumProgKubeliumFlwConnectV4    = "kubelium_flw_connect_v4"
+	kubeliumProgKubeliumFlwConnectV6    = "kubelium_flw_connect_v6"
+	kubeliumProgKubeliumFlwProcessExec  = "kubelium_flw_process_exec"
+	kubeliumProgKubeliumFlwProcessExit  = "kubelium_flw_process_exit"
+	kubeliumProgKubeliumFlwProcessFork  = "kubelium_flw_process_fork"
+	kubeliumProgKubeliumFlwState        = "kubelium_flw_state"
+	kubeliumProgKubeliumFlwUdpSend      = "kubelium_flw_udp_send"
+	kubeliumProgKubeliumFlwUdpSendV6    = "kubelium_flw_udp_send_v6"
 )
 
 // loadKubelium returns the embedded CollectionSpec for kubelium.
@@ -128,14 +129,15 @@ type kubeliumSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kubeliumProgramSpecs struct {
-	KubeliumFlwConnectV4   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v4"`
-	KubeliumFlwConnectV6   *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v6"`
-	KubeliumFlwProcessExec *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exec"`
-	KubeliumFlwProcessExit *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exit"`
-	KubeliumFlwProcessFork *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_fork"`
-	KubeliumFlwState       *ebpf.ProgramSpec `ebpf:"kubelium_flw_state"`
-	KubeliumFlwUdpSend     *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send"`
-	KubeliumFlwUdpSendV6   *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send_v6"`
+	KubeliumFlwAcceptLegacy *ebpf.ProgramSpec `ebpf:"kubelium_flw_accept_legacy"`
+	KubeliumFlwConnectV4    *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v4"`
+	KubeliumFlwConnectV6    *ebpf.ProgramSpec `ebpf:"kubelium_flw_connect_v6"`
+	KubeliumFlwProcessExec  *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exec"`
+	KubeliumFlwProcessExit  *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_exit"`
+	KubeliumFlwProcessFork  *ebpf.ProgramSpec `ebpf:"kubelium_flw_process_fork"`
+	KubeliumFlwState        *ebpf.ProgramSpec `ebpf:"kubelium_flw_state"`
+	KubeliumFlwUdpSend      *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send"`
+	KubeliumFlwUdpSendV6    *ebpf.ProgramSpec `ebpf:"kubelium_flw_udp_send_v6"`
 }
 
 // kubeliumMapSpecs contains maps before they are loaded into the kernel.
@@ -202,18 +204,20 @@ type kubeliumVariables struct {
 //
 // It can be passed to loadKubeliumObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kubeliumPrograms struct {
-	KubeliumFlwConnectV4   *ebpf.Program `ebpf:"kubelium_flw_connect_v4"`
-	KubeliumFlwConnectV6   *ebpf.Program `ebpf:"kubelium_flw_connect_v6"`
-	KubeliumFlwProcessExec *ebpf.Program `ebpf:"kubelium_flw_process_exec"`
-	KubeliumFlwProcessExit *ebpf.Program `ebpf:"kubelium_flw_process_exit"`
-	KubeliumFlwProcessFork *ebpf.Program `ebpf:"kubelium_flw_process_fork"`
-	KubeliumFlwState       *ebpf.Program `ebpf:"kubelium_flw_state"`
-	KubeliumFlwUdpSend     *ebpf.Program `ebpf:"kubelium_flw_udp_send"`
-	KubeliumFlwUdpSendV6   *ebpf.Program `ebpf:"kubelium_flw_udp_send_v6"`
+	KubeliumFlwAcceptLegacy *ebpf.Program `ebpf:"kubelium_flw_accept_legacy"`
+	KubeliumFlwConnectV4    *ebpf.Program `ebpf:"kubelium_flw_connect_v4"`
+	KubeliumFlwConnectV6    *ebpf.Program `ebpf:"kubelium_flw_connect_v6"`
+	KubeliumFlwProcessExec  *ebpf.Program `ebpf:"kubelium_flw_process_exec"`
+	KubeliumFlwProcessExit  *ebpf.Program `ebpf:"kubelium_flw_process_exit"`
+	KubeliumFlwProcessFork  *ebpf.Program `ebpf:"kubelium_flw_process_fork"`
+	KubeliumFlwState        *ebpf.Program `ebpf:"kubelium_flw_state"`
+	KubeliumFlwUdpSend      *ebpf.Program `ebpf:"kubelium_flw_udp_send"`
+	KubeliumFlwUdpSendV6    *ebpf.Program `ebpf:"kubelium_flw_udp_send_v6"`
 }
 
 func (p *kubeliumPrograms) Close() error {
 	return _KubeliumClose(
+		p.KubeliumFlwAcceptLegacy,
 		p.KubeliumFlwConnectV4,
 		p.KubeliumFlwConnectV6,
 		p.KubeliumFlwProcessExec,

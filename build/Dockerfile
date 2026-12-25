@@ -13,7 +13,14 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t kubelium/sensor:TAG .
 
 # --- build stage -------------------------------------------------------------
-FROM golang:1.26-bookworm AS build
+#
+# The Go patch version is PINNED, not floating. `golang:1.26` resolves to
+# whatever 1.26.x is current at build time, so two builds of the same commit can
+# ship different standard libraries — and an older one carries known
+# vulnerabilities. govulncheck reports 32 stdlib findings against go1.26.0 and
+# none against go1.26.12. Keep this in sync with GO_VERSION in the Makefile.
+ARG GO_VERSION=1.26.12
+FROM golang:${GO_VERSION}-bookworm AS build
 
 WORKDIR /src
 

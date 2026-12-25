@@ -1,0 +1,289 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+  REQUIRES A POLICY-CAPABLE CNI.
+
+  kindnet does not enforce NetworkPolicy, so on a kind cluster these objects are
+  created and do nothing. Installing Calico or Cilium is what makes them real;
+  otherwise the isolation they describe is decorative.
+*/}}
+{{- if .Values.traceIngest.enabled }}
+# --- sensor: egress to trace-ingest and DNS only ------------------------------
+#
+# The implicit default-deny on everything else is the point. The sensor is
+# privileged, hostPID and seccomp-Unconfined; if it is ever compromised, this is
+# what stops it reaching the API server, the metadata endpoint, or anything
+# else on the network. It has no ClusterRole, and this policy is what makes that
+# meaningful rather than merely absent.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium-sensor.fullname" . }}-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium-sensor.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium-sensor.selectorLabels" . | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    {{- include "kubelium.dnsEgress" . | nindent 4 }}
+    {{- if eq .Values.config.export.mode "push" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.traceIngest.service.port }}
+    {{- end }}
+    {{- with .Values.networkPolicy.sensorExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the sensor may push records. Without this, any Pod in the namespace
+    # could POST fabricated flow records and draw edges that never existed.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium-sensor.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.traceIngest.service.port }}
+    # graph-api reads the edge table.
+    {{- if .Values.graphApi.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.traceIngest.service.port }}
+    {{- end }}
+    # Prometheus scrapes /metrics.
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.metrics.port }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "trace-ingest") }}-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "trace-ingest") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    {{- include "kubelium.dnsEgress" . | nindent 4 }}
+    {{- if and .Values.traceIngest.identity.enabled .Values.identity.enabled }}
+    # The identity mirror. trace-ingest holds no API credentials of its own; it
+    # learns pods from this stream.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.identity.service.port }}
+    {{- end }}
+{{- end }}
+{{- if .Values.identity.enabled }}
+---
+# --- identity: egress to the API server and DNS ------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    {{- include "kubelium.dnsEgress" . | nindent 4 }}
+    # The API server. apiServerCIDR is REQUIRED with no default: a wrong guess
+    # would silently break identity and look like a graph bug.
+    #
+    # The PORT is configurable because it is not universal. Managed control
+    # planes and most kubeadm clusters serve on 443, but k3s listens on 6443 --
+    # and a hardcoded 443 made identity's watch fail on a real k3s cluster with
+    # no error to explain it. NetworkPolicy matches the post-DNAT destination,
+    # so this must be the port the API server actually listens on.
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.identity.apiServerCIDR | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.identity.apiServerPort | int }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "identity") }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "identity") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    {{- if .Values.traceIngest.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.identity.service.port }}
+    {{- end }}
+    {{- if .Values.graphApi.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.identity.service.port }}
+    {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.metrics.port }}
+{{- end }}
+{{- if .Values.graphApi.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    {{- include "kubelium.dnsEgress" . | nindent 4 }}
+    {{- if .Values.traceIngest.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "trace-ingest") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.traceIngest.service.port }}
+    {{- end }}
+    {{- if .Values.identity.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "identity") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.identity.service.port }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    # The UI proxies /query, so a same-origin browser needs no CORS.
+    {{- if .Values.ui.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "ui") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.graphApi.service.port }}
+    {{- end }}
+    # An ingress controller in another namespace reaches it directly.
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.graphApi.service.port }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.metrics.port }}
+{{- end }}
+{{- if .Values.ui.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "ui") }}-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "ui") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "ui") | nindent 6 }}
+  policyTypes: ["Egress"]
+  egress:
+    {{- include "kubelium.dnsEgress" . | nindent 4 }}
+    # The UI serves /api/config from its own process, so it needs no egress at
+    # all in the same-origin deployment: the BROWSER talks to graph-api, not the
+    # UI Pod. An egress rule to graph-api is included only for a split
+    # deployment where the UI resolves the URL server-side.
+    {{- if .Values.ui.graphqlUrl }}
+    {{- if .Values.graphApi.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.graphApi.service.port }}
+    {{- end }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "ui") }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "ui") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "ui") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.ui.service.port }}
+{{- end }}
+{{- end }}

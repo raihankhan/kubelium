@@ -32,8 +32,10 @@ import (
 
 // Client is the only Kubernetes surface the rest of the sensor sees.
 //
-// A fake implementation exists for tests, so no test requires a live API
-// server.
+// FakeClient (fake.go) implements it, so no test requires a live API server.
+// That implementation was added later than this comment claimed: the claim was
+// false for most of this package's life, and informer.go, watchers.go and
+// enricher.go had zero coverage as a result.
 type Client interface {
 	// ServerVersion returns the API server version string, for the capability
 	// record. It is informational only.
@@ -56,38 +58,46 @@ type Client interface {
 // PodInfo is the subset of a Pod the sensor needs.
 //
 // Pod UID is the stable identity; name and IP are not (PLAN.md §10.2).
+//
+// The JSON tags are load-bearing, not decoration. This type crosses a process
+// boundary on the identity change stream, and without tags Go's encoder emits
+// the Go field names ("UID", "PodIP") while a decoder on the other side matches
+// them only case-insensitively against ITS OWN field names. A consumer using a
+// differently-named field -- or a projection that says "podUID" -- silently
+// receives an empty record rather than an error, which is how a mirror can
+// report being primed with 55 pods and resolve none of them.
 type PodInfo struct {
-	UID       string
-	Name      string
-	Namespace string
-	NodeName  string
-	PodIP     string
+	UID       string `json:"uid"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	NodeName  string `json:"nodeName"`
+	PodIP     string `json:"podIP"`
 	// HostIP is the node the Pod runs on.
-	HostIP string
+	HostIP string `json:"hostIP"`
 	// Labels are copied because they are small and bounded by the API server's
 	// own limits. They are never used as a metric label.
-	Labels map[string]string
+	Labels map[string]string `json:"labels,omitempty"`
 	// Owners are the Pod's ownerReferences, used to resolve the workload chain.
-	Owners []OwnerRef
+	Owners []OwnerRef `json:"owners,omitempty"`
 	// Containers are the Pod's containerStatuses, used to map a container ID to
 	// a name and image without a runtime client.
-	Containers []ContainerStatus
+	Containers []ContainerStatus `json:"containers,omitempty"`
 	// StartTime is when the Pod was created, used for time-aware IP resolution.
-	StartTime time.Time
+	StartTime time.Time `json:"startTime"`
 	// Deleted is set when the Pod was observed terminating, so a historical
 	// mapping can be retained without being treated as current.
-	Deleted bool
+	Deleted bool `json:"deleted"`
 	// ObservedAt is when this record was last updated.
-	ObservedAt time.Time
+	ObservedAt time.Time `json:"observedAt"`
 }
 
 // OwnerRef is a controller reference.
 type OwnerRef struct {
-	Kind string
-	Name string
-	UID  string
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	UID  string `json:"uid"`
 	// Controller is true for the managing controller.
-	Controller bool
+	Controller bool `json:"controller"`
 }
 
 // ContainerStatus maps a container ID to its name and image.
@@ -97,15 +107,15 @@ type OwnerRef struct {
 type ContainerStatus struct {
 	// ID is the container ID as reported by the runtime, normally prefixed
 	// (for example "containerd://<64hex>"). The prefix is stripped before use.
-	ID string
+	ID string `json:"id"`
 	// Name is the container name within the Pod.
-	Name string
+	Name string `json:"name"`
 	// Image is the image reference.
-	Image string
+	Image string `json:"image"`
 	// ImageID is the resolved image digest.
-	ImageID string
+	ImageID string `json:"imageID"`
 	// Running reports whether the container is currently running.
-	Running bool
+	Running bool `json:"running"`
 }
 
 // PodWatcher delivers Pod updates.
@@ -128,11 +138,11 @@ type PodUpdate struct {
 
 // WorkloadInfo is a controller object used for owner-chain resolution.
 type WorkloadInfo struct {
-	Kind      string
-	Name      string
-	Namespace string
-	UID       string
-	Owners    []OwnerRef
+	Kind      string     `json:"kind"`
+	Name      string     `json:"name"`
+	Namespace string     `json:"namespace"`
+	UID       string     `json:"uid"`
+	Owners    []OwnerRef `json:"owners,omitempty"`
 }
 
 // WorkloadWatcher delivers controller updates.
@@ -150,28 +160,40 @@ type WorkloadUpdate struct {
 
 // ServiceInfo is a Service.
 type ServiceInfo struct {
-	Name      string
-	Namespace string
-	UID       string
-	ClusterIP string
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	UID       string `json:"uid"`
+	ClusterIP string `json:"clusterIP"`
 	// ClusterIPs includes all assigned IPs, for dual-stack Services.
-	ClusterIPs []string
+	ClusterIPs []string `json:"clusterIPs,omitempty"`
+
+	// Deleted marks a Service that has been removed. The record is retained so
+	// a late event can still resolve; only the live IP index is dropped.
+	Deleted bool `json:"deleted"`
+	// ObservedAt is when the cache last saw this object.
+	ObservedAt time.Time `json:"observedAt"`
 }
 
 // EndpointInfo is one EndpointSlice.
 type EndpointInfo struct {
-	Name      string
-	Namespace string
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
 	// ServiceName is the owning Service, from the
 	// kubernetes.io/service-name label.
-	ServiceName string
+	ServiceName string `json:"serviceName"`
 	// Addresses are the endpoint IPs in this slice.
-	Addresses []string
+	Addresses []string `json:"addresses,omitempty"`
 	// PodUIDs are the Pods backing these endpoints, where the slice references
 	// them by targetRef.
-	PodUIDs []string
+	PodUIDs []string `json:"podUIDs,omitempty"`
 	// AddressType is IPv4, IPv6 or FQDN.
-	AddressType string
+	AddressType string `json:"addressType"`
+
+	// Deleted marks a slice that has been removed. The record is retained so a
+	// late event can still resolve; only the Service index is dropped.
+	Deleted bool `json:"deleted"`
+	// ObservedAt is when the cache last saw this object.
+	ObservedAt time.Time `json:"observedAt"`
 }
 
 // ServiceWatcher delivers Service and EndpointSlice updates.

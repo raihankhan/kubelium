@@ -393,3 +393,193 @@ func TestErrorsAreDistinct(t *testing.T) {
 	require.False(t, errors.Is(ErrNotFound, ErrAmbiguous))
 	require.False(t, errors.Is(ErrAmbiguous, ErrNotFound))
 }
+
+// TestClusterIPToServiceToPodUID completes the PLAN.md §10.4 chain.
+//
+// The previous endpointByIP index was written on every upsert and never read,
+// so a destination behind a headless Service was unresolvable: a headless
+// Service has no ClusterIP, so the ClusterIP index cannot reach it at all.
+func TestClusterIPToServiceToPodUID(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertService(ServiceInfo{
+		Name: "db", Namespace: "prod", ClusterIP: "10.96.0.10",
+	})
+	c.UpsertEndpointSlice(EndpointInfo{
+		Name:        "db-abc",
+		Namespace:   "prod",
+		ServiceName: "db",
+		Addresses:   []string{"10.244.1.5"},
+		PodUIDs:     []string{"pod-uid-1", "pod-uid-2"},
+	})
+
+	svc, err := c.ResolveServiceByIP("10.96.0.10")
+	require.NoError(t, err, "the ClusterIP must resolve to its Service")
+	assert.Equal(t, "db", svc.Name)
+
+	pods := c.ServiceBackingPods("prod", "db")
+	assert.ElementsMatch(t, []string{"pod-uid-1", "pod-uid-2"}, pods,
+		"the Service must resolve to the Pods backing it")
+}
+
+// TestHeadlessServiceResolvesViaEndpoints covers the case the ClusterIP index
+// cannot reach at all.
+func TestHeadlessServiceResolvesViaEndpoints(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertService(ServiceInfo{
+		Name: "headless", Namespace: "prod", ClusterIP: "None",
+	})
+	c.UpsertEndpointSlice(EndpointInfo{
+		Name:        "headless-xyz",
+		Namespace:   "prod",
+		ServiceName: "headless",
+		Addresses:   []string{"10.244.2.7"},
+		PodUIDs:     []string{"pod-uid-9"},
+	})
+
+	_, err := c.ResolveServiceByIP("10.244.2.7")
+	assert.ErrorIs(t, err, ErrNotFound,
+		"a headless Service has no ClusterIP and must not be indexed by IP")
+
+	assert.Equal(t, []string{"pod-uid-9"}, c.ServiceBackingPods("prod", "headless"),
+		"a headless Service is reachable only through its EndpointSlices")
+}
+
+// TestDeleteServiceRetainsHistory is the regression guard for a missing delete
+// path.
+//
+// The watcher emitted Delete and the enricher ignored it, so deleted Services
+// accumulated forever and a RECYCLED ClusterIP resolved to the old Service --
+// silently attributing traffic to something that no longer exists.
+func TestDeleteServiceRetainsHistory(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertService(ServiceInfo{
+		Name: "old", Namespace: "prod", ClusterIP: "10.96.0.20",
+	})
+
+	_, err := c.ResolveServiceByIP("10.96.0.20")
+	require.NoError(t, err)
+
+	c.DeleteService("prod", "old")
+
+	_, err = c.ResolveServiceByIP("10.96.0.20")
+	assert.ErrorIs(t, err, ErrNotFound,
+		"a deleted Service must not resolve by IP, or a recycled ClusterIP "+
+			"would attribute traffic to it")
+
+	// A NEW Service reusing the ClusterIP must resolve to itself.
+	c.UpsertService(ServiceInfo{
+		Name: "new", Namespace: "prod", ClusterIP: "10.96.0.20",
+	})
+	svc, err := c.ResolveServiceByIP("10.96.0.20")
+	require.NoError(t, err)
+	assert.Equal(t, "new", svc.Name,
+		"a recycled ClusterIP must resolve to the NEW Service")
+}
+
+// TestDeleteServiceOnUnknownIsNoop verifies a delete arriving before the add
+// does not corrupt state. The informer does not reorder events.
+func TestDeleteServiceOnUnknownIsNoop(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	assert.NotPanics(t, func() { c.DeleteService("prod", "never-existed") })
+	assert.NotPanics(t, func() { c.DeleteEndpointSlice("prod", "never-existed") })
+}
+
+// TestDeleteEndpointSliceDropsServiceIndex verifies a Service whose backing
+// Pods all went away stops resolving to them.
+func TestDeleteEndpointSliceDropsServiceIndex(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertService(ServiceInfo{Name: "db", Namespace: "prod", ClusterIP: "10.96.0.30"})
+	c.UpsertEndpointSlice(EndpointInfo{
+		Name:        "db-abc",
+		Namespace:   "prod",
+		ServiceName: "db",
+		PodUIDs:     []string{"pod-uid-1"},
+	})
+	require.Equal(t, []string{"pod-uid-1"}, c.ServiceBackingPods("prod", "db"))
+
+	c.DeleteEndpointSlice("prod", "db-abc")
+
+	assert.Empty(t, c.ServiceBackingPods("prod", "db"),
+		"a Service whose slices are gone must not report stale backing Pods")
+
+	// The Service itself still resolves by IP: deleting a slice is not
+	// deleting the Service.
+	_, err := c.ResolveServiceByIP("10.96.0.30")
+	assert.NoError(t, err)
+}
+
+// TestDeletedFlagReachesIdentity is the phantom-node guard.
+//
+// A deleted Pod is deliberately retained so a late event can resolve, which
+// means its name, namespace and labels all still look current. Without the
+// flag a live topology renders it as a node that no longer exists.
+func TestDeletedFlagReachesIdentity(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertPod(testPod("uid-1", "web", "prod", "10.244.3.9"))
+
+	livePod, err := c.ResolveByPodUID("uid-1")
+	require.NoError(t, err)
+	live := c.ToKubernetesIdentity(livePod)
+	assert.False(t, live.Deleted, "a live Pod must not be marked deleted")
+	assert.Equal(t, "web", live.PodName)
+
+	c.DeletePod("uid-1")
+
+	gonePod, err := c.ResolveByPodUID("uid-1")
+	require.NoError(t, err, "a deleted Pod is retained so a late event resolves")
+	gone := c.ToKubernetesIdentity(gonePod)
+	assert.True(t, gone.Deleted,
+		"a retained tombstone must be distinguishable from a live Pod")
+	assert.Equal(t, "web", gone.PodName, "identity is retained for late events")
+}
+
+// TestServiceBackingPodsIsCopied verifies a caller cannot mutate the cache
+// through the returned slice.
+func TestServiceBackingPodsIsCopied(t *testing.T) {
+	c := NewCache(CacheOptions{})
+
+	c.UpsertEndpointSlice(EndpointInfo{
+		Name: "db-abc", Namespace: "prod", ServiceName: "db",
+		PodUIDs: []string{"pod-uid-1"},
+	})
+
+	first := c.ServiceBackingPods("prod", "db")
+	require.Len(t, first, 1)
+	first[0] = "MUTATED"
+
+	second := c.ServiceBackingPods("prod", "db")
+	assert.Equal(t, []string{"pod-uid-1"}, second,
+		"the cache must not be reachable through a returned slice")
+}
+
+// TestUpsertStampsObservedAt guards a field that was only ever set on delete.
+//
+// ObservedAt was stamped in DeleteService and DeleteEndpointSlice but not in the
+// upserts, so a live Service reported a zero timestamp. Verified against a live
+// cluster: the API returned "ObservedAt":"0001-01-01T00:00:00Z" for a healthy
+// Service.
+func TestUpsertStampsObservedAt(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	c := NewCache(CacheOptions{Now: func() time.Time { return now }})
+
+	c.UpsertService(ServiceInfo{Name: "db", Namespace: "prod", ClusterIP: "10.96.0.10"})
+	c.UpsertEndpointSlice(EndpointInfo{
+		Name: "db-abc", Namespace: "prod", ServiceName: "db",
+	})
+
+	svc, err := c.ResolveServiceByIP("10.96.0.10")
+	require.NoError(t, err)
+	assert.Equal(t, now, svc.ObservedAt,
+		"a live Service must report when it was observed, not a zero time")
+
+	// The EndpointSlice is not reachable through a public accessor, so assert
+	// through the delete path which reads the same record.
+	c.DeleteEndpointSlice("prod", "db-abc")
+	assert.Empty(t, c.ServiceBackingPods("prod", "db"))
+}

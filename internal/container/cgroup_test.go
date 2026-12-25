@@ -3,6 +3,8 @@
 package container
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -264,4 +266,133 @@ func TestBareContainerIDStillWorks(t *testing.T) {
 	assert.True(t, got.IsContainer)
 	assert.Equal(t, cid, got.ContainerID,
 		"a bare 64-hex component must still be recognised when no prefix exists")
+}
+
+// TestQoSReachesContainerIdentity guards a field that was parsed and then
+// dropped.
+//
+// ParseCgroupPath already derived QoS from the cgroup path, but
+// events.ContainerIdentity had no field for it, so it never reached a record.
+// Unlike Name and Image it needs no Kubernetes API call, which makes it one of
+// the few identity fields that survives when enrichment moves downstream.
+func TestQoSReachesContainerIdentity(t *testing.T) {
+	// A 64-hex container ID is required: a shorter one is correctly rejected as
+	// not-a-container, so a fake ID would test the wrong thing.
+	const cid = "082e589a61e60000000000000000000000000000000000000000000000000000"
+	const uid = "95eb725a_9455_4ee3_9326_79db271e8412"
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{
+			"besteffort",
+			"0::/kubepods.slice/kubepods-besteffort.slice/" +
+				"kubepods-besteffort-pod" + uid + ".slice/" +
+				"cri-containerd-" + cid + ".scope",
+			"besteffort",
+		},
+		{
+			"burstable",
+			"0::/kubepods.slice/kubepods-burstable.slice/" +
+				"kubepods-burstable-pod" + uid + ".slice/" +
+				"cri-containerd-" + cid + ".scope",
+			"burstable",
+		},
+		{
+			"guaranteed",
+			"0::/kubepods.slice/kubepods-pod" + uid + ".slice/" +
+				"cri-containerd-" + cid + ".scope",
+			"guaranteed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewCgroupResolver(nil)
+
+			got, err := r.ResolveByCgroup(context.Background(), tc.path)
+			require.NoError(t, err, "a container cgroup must resolve with no API")
+			require.NotNil(t, got)
+
+			assert.Equal(t, tc.want, got.QoS,
+				"QoS must survive into the identity, not be parsed and discarded")
+			assert.NotEmpty(t, got.ID, "container ID must still be resolved")
+		})
+	}
+}
+
+// TestQoSSurvivesSandboxFallback verifies QoS is not lost on the sandbox path,
+// which mutates the identity in place after a container-status miss.
+func TestQoSSurvivesSandboxFallback(t *testing.T) {
+	const cid = "082e589a61e60000000000000000000000000000000000000000000000000000"
+	const uid = "95eb725a_9455_4ee3_9326_79db271e8412"
+
+	// A resolver whose MetadataSource always misses, which is what a pod
+	// sandbox looks like to the API.
+	r := NewCgroupResolver(&stubMetadata{})
+
+	got, err := r.ResolveByCgroup(context.Background(),
+		"0::/kubepods.slice/kubepods-burstable.slice/"+
+			"kubepods-burstable-pod"+uid+".slice/"+
+			"cri-containerd-"+cid+".scope")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	assert.Equal(t, "burstable", got.QoS,
+		"QoS must survive the sandbox fallback path")
+}
+
+// stubMetadata is a MetadataSource that never resolves anything, modelling the
+// pod-sandbox case where containerStatuses has no entry.
+type stubMetadata struct{}
+
+func (stubMetadata) ContainerMetadata(context.Context, string) (ContainerMetadata, error) {
+	return ContainerMetadata{}, ErrNotFound
+}
+
+func (stubMetadata) PodMetadata(context.Context, string) (PodMetadata, error) {
+	return PodMetadata{}, ErrNotFound
+}
+
+// TestHostUnitReturnsSystemdUnitForHostProcesses covers the accessor that lets
+// host traffic be attributed to a named service.
+//
+// ResolveByCgroup returns ErrNotFound for a host process, so the unit it parsed
+// was never attached to a record. Without this, kubelet/containerd/CNI traffic
+// appears anonymous in a topology instead of as a named node.
+func TestHostUnitReturnsSystemdUnitForHostProcesses(t *testing.T) {
+	r := NewCgroupResolver(nil)
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"service", "0::/system.slice/k3s.service\n", "k3s.service"},
+		{"service no newline", "0::/system.slice/containerd.service", "containerd.service"},
+		{"scope", "0::/system.slice/system-sshd.scope\n", "system-sshd.scope"},
+		{"socket", "0::/system.slice/docker.socket\n", "docker.socket"},
+		// A container's cgroup also ends in .scope, so a suffix check alone would
+		// misreport it as a host unit. HostUnit must return "" because
+		// IsContainer is true, not because the suffix is unrecognised.
+		//
+		// The ID is built programmatically: a hand-typed 64-hex literal is easy
+		// to get one character wrong, and a short ID parses as not-a-container,
+		// which would make this case pass for the wrong reason.
+		{"container yields nothing despite .scope suffix",
+			"0::/kubepods.slice/kubepods-besteffort.slice/" +
+				"kubepods-besteffort-pod95eb725a_9455_4ee3_9326_79db271e8412.slice/" +
+				"cri-containerd-" + strings.Repeat("0", 64) + ".scope",
+			""},
+		{"empty path", "", ""},
+		{"not a unit", "0::/user.slice\n", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, r.HostUnit(tc.path))
+		})
+	}
 }

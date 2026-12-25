@@ -242,6 +242,23 @@ func newServiceWatcher(ctx context.Context, c *clientsetClient) (*serviceWatcher
 	w.svcInformer = cache.NewSharedIndexInformer(svcLW, &corev1.Service{}, c.resync, cache.Indexers{})
 	w.epInformer = cache.NewSharedIndexInformer(epLW, &discoveryv1.EndpointSlice{}, c.resync, cache.Indexers{})
 
+	// Surface watch failures. Err() was declared on the interface but never
+	// written, so Stats().WatchErrors was permanently 0 -- a counter that
+	// cannot fire reads as "no errors".
+	onErr := func(what string) func(*cache.Reflector, error) {
+		return func(_ *cache.Reflector, err error) {
+			w.mu.Lock()
+			if w.err == nil {
+				w.err = err
+			}
+			w.mu.Unlock()
+			c.log.Warn().Err(err).Str("watch", what).
+				Msg("kubernetes watch error; client-go will retry")
+		}
+	}
+	_ = w.svcInformer.SetWatchErrorHandler(onErr("services"))
+	_ = w.epInformer.SetWatchErrorHandler(onErr("endpointslices"))
+
 	_, _ = w.svcInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if s, ok := obj.(*corev1.Service); ok {

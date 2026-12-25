@@ -7,4 +7,30 @@ metadata:
     {{- include "kubelium-sensor.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- toYaml .Values.config | nindent 4 }}
+    {{- $cfg := deepCopy .Values.config }}
+    {{- /*
+      The push endpoint is DERIVED, not configured.
+
+      Leaving it to the operator means two things must be kept in step by hand:
+      the Service name the chart generates, and the scheme implied by whether
+      trace-ingest TLS is on. Getting either wrong produces a sensor that
+      crashloops or silently ships plaintext, so the chart computes it.
+
+      The user's own endpoint wins if they set one, which is what a split
+      deployment or an external collector needs.
+    */}}
+    {{- if eq $cfg.export.mode "push" }}
+      {{- if not $cfg.export.push.endpoint }}
+        {{- if .Values.traceIngest.enabled }}
+          {{- $scheme := ternary "https" "http" .Values.traceIngest.tls.enabled }}
+          {{- $_ := set $cfg.export.push "endpoint" (printf "%s://%s:%d/v1/ingest" $scheme (include "kubelium.componentHost" (dict "root" . "component" "trace-ingest")) (int .Values.traceIngest.service.port)) }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- /*
+      tlsSecretName is a CHART field, not a config key. Leaving it in would put a
+      value in the ConfigMap that the sensor does not read, which is harmless
+      today but becomes a silent trap the day config parsing is made strict.
+    */}}
+    {{- $_ := unset $cfg.export.push "tlsSecretName" }}
+    {{- toYaml $cfg | nindent 4 }}

@@ -66,7 +66,7 @@ static __always_inline int read_dest(struct sockaddr *uaddr, __u16 *family,
 	if (fam == KUBELIUM_AF_INET6) {
 		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)uaddr;
 
-		BPF_CORE_READ_INTO(daddr, sin6, sin6_addr.in6_u.u6_addr8);
+		READ_IPV6(daddr, sin6, sin6_addr);
 		*dport = bpf_ntohs(BPF_CORE_READ(sin6, sin6_port));
 		return 0;
 	}

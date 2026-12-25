@@ -1,0 +1,139 @@
+{{- if .Values.graphApi.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+spec:
+  replicas: {{ .Values.graphApi.replicas }}
+  selector:
+    matchLabels:
+      {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 8 }}
+      {{- with .Values.graphApi.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- if and .Values.traceIngest.enabled .Values.traceIngest.tls.enabled }}
+        # Same reason as trace-ingest: a Secret volume is root-owned, so a
+        # non-root process cannot read a 0400 file in it.
+        fsGroup: 65532
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: graph-api
+          image: {{ include "kubelium.componentImage" (dict "root" . "spec" .Values.graphApi.image) | quote }}
+          imagePullPolicy: {{ .Values.graphApi.image.pullPolicy }}
+          args:
+            - --listen=:{{ .Values.graphApi.service.port }}
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            - --log-level={{ .Values.graphApi.logLevel }}
+            - --log-format={{ .Values.graphApi.logFormat }}
+            - --ingest-url={{ printf "%s://%s:%d" (ternary "https" "http" .Values.traceIngest.tls.enabled) (include "kubelium.componentHost" (dict "root" . "component" "trace-ingest")) (int .Values.traceIngest.service.port) }}
+            {{- if and .Values.traceIngest.enabled .Values.traceIngest.tls.enabled }}
+            - --ingest-ca-file=/etc/kubelium/ingest-ca/{{ .Values.traceIngest.tls.caKey }}
+            {{- end }}
+            - --identity-url={{ printf "http://%s:%d" (include "kubelium.componentHost" (dict "root" . "component" "identity")) (int .Values.identity.service.port) }}
+            - --tick={{ .Values.graphApi.tick }}
+            - --max-subscribers={{ .Values.graphApi.maxSubscribers }}
+            - --playground={{ .Values.graphApi.playground }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (int .Values.graphApi.memoryLimitMB) | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.graphApi.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.graphApi.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            {{- if and .Values.traceIngest.enabled .Values.traceIngest.tls.enabled }}
+            - name: ingest-ca
+              mountPath: /etc/kubelium/ingest-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if and .Values.traceIngest.enabled .Values.traceIngest.tls.enabled }}
+        # Only the CA, not the key: graph-api is a READER and needs to verify
+        # trace-ingest's certificate, nothing more. Mounting the whole Secret
+        # would hand it a private key it has no use for.
+        - name: ingest-ca
+          secret:
+            secretName: {{ .Values.traceIngest.tls.secretName }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.traceIngest.tls.caKey }}
+                path: {{ .Values.traceIngest.tls.caKey }}
+        {{- end }}
+      {{- with .Values.graphApi.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.graphApi.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.graphApi.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubelium.componentName" (dict "root" . "component" "graph-api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubelium.componentLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+spec:
+  type: {{ .Values.graphApi.service.type }}
+  selector:
+    {{- include "kubelium.componentSelectorLabels" (dict "root" . "component" "graph-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.graphApi.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

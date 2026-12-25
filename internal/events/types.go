@@ -196,12 +196,24 @@ func (e Endpoint) IsUnspecified() bool {
 	return e.IP.IsUnspecified()
 }
 
-// String renders the endpoint as ip:port.
+// String renders the endpoint as ip:port, bracketing IPv6.
+//
+// The brackets are load-bearing, not cosmetic. A bare IPv6 address already
+// contains colons, so `2a00:1450:4001:80f::200e:443` is ambiguous: a consumer
+// cannot tell where the address ends and the port begins. On a real cluster the
+// downstream parser passed the whole string through as the address, which
+// produced nodes labelled `2a00:::443` -- the port masquerading as part of the
+// IP. net.SplitHostPort requires the bracketed form and parses it correctly.
 func (e Endpoint) String() string {
 	if len(e.IP) == 0 {
 		return fmt.Sprintf(":%d", e.Port)
 	}
-	return fmt.Sprintf("%s:%d", e.IP.String(), e.Port)
+	// To4 returns non-nil only for a genuine IPv4 address, so an IPv4-mapped
+	// IPv6 address (::ffff:10.0.0.1) is rendered as the IPv4 it is.
+	if v4 := e.IP.To4(); v4 != nil {
+		return fmt.Sprintf("%s:%d", v4.String(), e.Port)
+	}
+	return fmt.Sprintf("[%s]:%d", e.IP.String(), e.Port)
 }
 
 // NetworkTuple is the observed 5-tuple.
@@ -250,6 +262,15 @@ type ContainerIdentity struct {
 	// PodNamespace is set when a container resolves to a Pod but the API does
 	// not expose a container name, which is the case for a pod sandbox.
 	PodNamespace string `json:"podNamespace,omitempty"`
+
+	// QoS is the Pod's quality-of-service class (besteffort, burstable,
+	// guaranteed), derived from the cgroup path alone.
+	//
+	// It was already parsed by container.ParseCgroupPath but never reached a
+	// record, because this struct had no field for it. Unlike Name and Image it
+	// needs no Kubernetes API call, so it survives when enrichment moves to a
+	// downstream service.
+	QoS string `json:"qos,omitempty"`
 }
 
 // KubernetesIdentity identifies the workload an event belongs to.
@@ -264,6 +285,15 @@ type KubernetesIdentity struct {
 	ServiceName  string            `json:"serviceName,omitempty"`
 	ServiceNS    string            `json:"serviceNamespace,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
+
+	// Deleted marks a Pod that has been removed but is still retained so a late
+	// event can resolve.
+	//
+	// Without it a consumer cannot tell a live Pod from a tombstone, which
+	// renders as a phantom node in a live topology: the record is deliberately
+	// kept after deletion, and the name, namespace and labels all still look
+	// current.
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 // DNSObservation carries parsed DNS metadata.

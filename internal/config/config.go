@@ -52,6 +52,7 @@ type Config struct {
 	Flow       FlowConfig       `json:"flow"`
 	Export     ExportConfig     `json:"export"`
 	Buffer     BufferConfig     `json:"buffer"`
+	Runtime    RuntimeConfig    `json:"runtime"`
 	Logging    LoggingConfig    `json:"logging"`
 	Paths      PathsConfig      `json:"paths"`
 }
@@ -128,16 +129,83 @@ type FlowConfig struct {
 	MaximumEntries    int      `json:"maximumEntries"`
 }
 
+// PushConfig configures the HTTP push exporter.
+type PushConfig struct {
+	// Endpoint is the full URL batches are POSTed to.
+	Endpoint string `json:"endpoint"`
+
+	// QueueBytes bounds the in-memory queue. Zero selects 32 MiB.
+	//
+	// The sensor runs with readOnlyRootFilesystem, so there is no disk spool to
+	// spill to: when the queue is full the OLDEST records are dropped and
+	// counted. A longer outage cannot be absorbed at any size.
+	QueueBytes int `json:"queueBytes"`
+
+	// FlushInterval seals a partially filled batch so a quiet node still ships.
+	// Zero selects 1s.
+	FlushInterval Duration `json:"flushInterval"`
+
+	// RequestTimeout bounds one delivery attempt. Zero selects 10s.
+	RequestTimeout Duration `json:"requestTimeout"`
+
+	// TLS paths for mTLS. An empty CA uses the system roots.
+	TLSCertFile string `json:"tlsCertFile"`
+	TLSKeyFile  string `json:"tlsKeyFile"`
+	TLSCAFile   string `json:"tlsCAFile"`
+}
+
 // ExportConfig selects the output mode.
 type ExportConfig struct {
-	Mode   string `json:"mode"`   // stdout | jsonl | none
+	// Mode is where records go.
+	//
+	//   stdout  - write JSONL to stdout (the historical default)
+	//   jsonl   - alias for stdout, kept for compatibility
+	//   none    - discard records entirely
+	//   push    - POST NDJSON batches to Push.Endpoint
+	//
+	// This field was validated but never branched on for the sensor's whole
+	// life: `none` still wrote to stdout, which is a silent lie to an operator
+	// who believed they had disabled export.
+	Mode   string `json:"mode"`   // stdout | jsonl | none | push
 	Format string `json:"format"` // jsonl
+
+	// Push configures the HTTP push exporter, required when Mode is "push".
+	Push PushConfig `json:"push"`
+
+	// RawObservations enables the per-event raw observation stream.
+	//
+	// It defaults to FALSE. A TCP connection produces roughly eleven kernel
+	// observations, and exporting a record for each one multiplies the sensor's
+	// cost by an order of magnitude for information the flow record already
+	// summarises (docs/IMPLEMENTATION_PLAN.md §2.4).
+	//
+	// This covers TCP observations only. UDP and DNS have no flow-record path,
+	// so their per-event records are always exported regardless of this flag;
+	// disabling them would silently stop observing UDP and DNS entirely.
+	//
+	// Enable it for kernel-level debugging, when the individual state
+	// transitions matter more than the aggregate.
+	RawObservations bool `json:"rawObservations"`
 }
 
 // BufferConfig bounds the on-disk spool.
 type BufferConfig struct {
 	MaximumMemoryMB int `json:"maximumMemoryMB"`
 	MaximumDiskMB   int `json:"maximumDiskMB"`
+}
+
+// RuntimeConfig bounds the Go runtime.
+type RuntimeConfig struct {
+	// MemoryLimitMB is the soft ceiling handed to the Go runtime as
+	// GOMEMLIMIT. Zero leaves the runtime default, which makes the process's
+	// footprint a function of GC timing rather than an explicit bound.
+	//
+	// GOMEMLIMIT is a SOFT limit: it makes the collector work harder as the
+	// heap approaches it, but the runtime will exceed it rather than fail. The
+	// container memory limit remains the hard bound and the OOM killer the
+	// backstop. Setting this to roughly 80% of the container limit leaves the
+	// runtime room to stay under the cgroup ceiling instead of being killed.
+	MemoryLimitMB int `json:"memoryLimitMB"`
 }
 
 // LoggingConfig controls the zerolog logger.
@@ -184,8 +252,12 @@ func Default() Config {
 			IdleTimeout:       Duration(60 * time.Second),
 			MaximumEntries:    100000,
 		},
-		Export: ExportConfig{Mode: "stdout", Format: "jsonl"},
+		Export: ExportConfig{Mode: "stdout", Format: "jsonl", RawObservations: false},
 		Buffer: BufferConfig{MaximumMemoryMB: 64, MaximumDiskMB: 256},
+		// 200MB against a 256Mi container limit: enough headroom that the
+		// collector is not thrashing at steady state, low enough that a growth
+		// regression surfaces as GC pressure rather than an OOM kill.
+		Runtime: RuntimeConfig{MemoryLimitMB: 200},
 		Logging: LoggingConfig{
 			Level:  "info",
 			Format: "json",
@@ -254,10 +326,18 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("buffer.maximumMemoryMB must be positive, got %d", c.Buffer.MaximumMemoryMB)
 	}
 
+	if c.Runtime.MemoryLimitMB < 0 {
+		return fmt.Errorf("runtime.memoryLimitMB must not be negative, got %d", c.Runtime.MemoryLimitMB)
+	}
+
+	if c.Export.Mode == "push" && c.Export.Push.Endpoint == "" {
+		return fmt.Errorf("export.push.endpoint is required when export.mode is %q", "push")
+	}
+
 	switch c.Export.Mode {
-	case "stdout", "jsonl", "none":
+	case "stdout", "jsonl", "none", "push":
 	default:
-		return fmt.Errorf("export.mode must be one of stdout|jsonl|none, got %q", c.Export.Mode)
+		return fmt.Errorf("export.mode must be one of stdout|jsonl|none|push, got %q", c.Export.Mode)
 	}
 
 	switch c.Logging.Level {

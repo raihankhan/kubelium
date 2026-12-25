@@ -4,6 +4,7 @@ package kubernetes
 
 import (
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -56,15 +57,25 @@ type Cache struct {
 	maxPods      int
 	maxIPHistory int
 
-	byUID        map[string]*PodInfo
-	byContainer  map[string]string // container ID -> Pod UID
-	byName       map[string]string // namespace/name -> Pod UID
-	byIP         map[string][]ipCandidate
-	workloads    map[string]*WorkloadInfo // kind/namespace/name
-	services     map[string]*ServiceInfo  // namespace/name
-	serviceByIP  map[string][]string      // ClusterIP -> namespace/name
-	endpoints    map[string]*EndpointInfo // namespace/name
-	endpointByIP map[string][]string      // endpoint IP -> namespace/name
+	byUID       map[string]*PodInfo
+	byContainer map[string]string // container ID -> Pod UID
+	byName      map[string]string // namespace/name -> Pod UID
+	byIP        map[string][]ipCandidate
+	workloads   map[string]*WorkloadInfo // kind/namespace/name
+	services    map[string]*ServiceInfo  // namespace/name
+	serviceByIP map[string][]string      // ClusterIP -> namespace/name
+	endpoints   map[string]*EndpointInfo // namespace/name
+
+	// endpointByService maps a Service key to the Pod UIDs backing it, which is
+	// what completes the PLAN.md §10.4 chain:
+	//   ClusterIP -> Service -> EndpointSlice -> Pod UID
+	//
+	// It replaces an endpointByIP index that was written on every upsert and
+	// never read. Besides being dead, an IP index is the wrong shape: the same
+	// Pod IP can back several slices, and resolving by IP reintroduces the
+	// ambiguity that the time-aware Pod-IP resolution exists to avoid. The
+	// chain only needs the Service -> Pods hop.
+	endpointByService map[string][]string // namespace/name -> Pod UIDs
 
 	// Counters for the health surface.
 	podEvents       uint64
@@ -98,18 +109,18 @@ func NewCache(opts CacheOptions) *Cache {
 	}
 
 	return &Cache{
-		now:          opts.Now,
-		maxPods:      opts.MaxPods,
-		maxIPHistory: opts.MaxIPHistory,
-		byUID:        make(map[string]*PodInfo),
-		byContainer:  make(map[string]string),
-		byName:       make(map[string]string),
-		byIP:         make(map[string][]ipCandidate),
-		workloads:    make(map[string]*WorkloadInfo),
-		services:     make(map[string]*ServiceInfo),
-		serviceByIP:  make(map[string][]string),
-		endpoints:    make(map[string]*EndpointInfo),
-		endpointByIP: make(map[string][]string),
+		now:               opts.Now,
+		maxPods:           opts.MaxPods,
+		maxIPHistory:      opts.MaxIPHistory,
+		byUID:             make(map[string]*PodInfo),
+		byContainer:       make(map[string]string),
+		byName:            make(map[string]string),
+		byIP:              make(map[string][]ipCandidate),
+		workloads:         make(map[string]*WorkloadInfo),
+		services:          make(map[string]*ServiceInfo),
+		serviceByIP:       make(map[string][]string),
+		endpoints:         make(map[string]*EndpointInfo),
+		endpointByService: make(map[string][]string),
 	}
 }
 
@@ -357,6 +368,7 @@ func (c *Cache) UpsertService(s ServiceInfo) {
 	defer c.mu.Unlock()
 
 	key := s.Namespace + "/" + s.Name
+	s.ObservedAt = c.now()
 	c.services[key] = &s
 
 	ips := s.ClusterIPs
@@ -382,16 +394,121 @@ func (c *Cache) UpsertEndpointSlice(e EndpointInfo) {
 	defer c.mu.Unlock()
 
 	key := e.Namespace + "/" + e.Name
+	e.ObservedAt = c.now()
 	c.endpoints[key] = &e
 
-	for _, ip := range e.Addresses {
-		if ip == "" {
+	// Index the backing Pods by the OWNING Service, which is the hop PLAN.md
+	// §10.4 needs. A headless Service has no ClusterIP, so it can only be
+	// reached through its slices -- without this index such a Service is
+	// unresolvable at all.
+	if e.ServiceName == "" {
+		return
+	}
+
+	svcKey := e.Namespace + "/" + e.ServiceName
+	for _, uid := range e.PodUIDs {
+		if uid == "" {
 			continue
 		}
-		if !contains(c.endpointByIP[ip], key) {
-			c.endpointByIP[ip] = append(c.endpointByIP[ip], key)
+		if !contains(c.endpointByService[svcKey], uid) {
+			c.endpointByService[svcKey] = append(c.endpointByService[svcKey], uid)
 		}
 	}
+}
+
+// DeleteService marks a Service as gone.
+//
+// The record is RETAINED, exactly as DeletePod does, because a late event may
+// still reference it. Previously there was no delete path at all: the watcher
+// emitted Delete and the enricher ignored it, so deleted Services accumulated
+// forever and a recycled ClusterIP resolved to the OLD Service.
+func (c *Cache) DeleteService(namespace, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := namespace + "/" + name
+	svc, ok := c.services[key]
+	if !ok {
+		return
+	}
+
+	svc.Deleted = true
+	svc.ObservedAt = c.now()
+
+	// Drop the live IP index entry so a recycled ClusterIP does not resolve to
+	// this Service. The record itself stays for late events.
+	ips := svc.ClusterIPs
+	if len(ips) == 0 && svc.ClusterIP != "" {
+		ips = []string{svc.ClusterIP}
+	}
+	for _, ip := range ips {
+		if ip == "" || ip == "None" {
+			continue
+		}
+		c.serviceByIP[ip] = remove(c.serviceByIP[ip], key)
+		if len(c.serviceByIP[ip]) == 0 {
+			delete(c.serviceByIP, ip)
+		}
+	}
+}
+
+// DeleteEndpointSlice marks an EndpointSlice as gone and drops its Service
+// index entry, so a Service whose backing Pods all went away stops resolving to
+// them.
+func (c *Cache) DeleteEndpointSlice(namespace, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := namespace + "/" + name
+	ep, ok := c.endpoints[key]
+	if !ok {
+		return
+	}
+
+	ep.Deleted = true
+	ep.ObservedAt = c.now()
+
+	if ep.ServiceName == "" {
+		return
+	}
+
+	svcKey := ep.Namespace + "/" + ep.ServiceName
+	for _, uid := range ep.PodUIDs {
+		c.endpointByService[svcKey] = remove(c.endpointByService[svcKey], uid)
+	}
+	if len(c.endpointByService[svcKey]) == 0 {
+		delete(c.endpointByService, svcKey)
+	}
+}
+
+// ServiceBackingPods returns the Pod UIDs backing a Service, completing the
+// PLAN.md §10.4 ClusterIP -> Service -> EndpointSlice -> Pod UID chain.
+//
+// An empty result is a real answer, not an error: a Service with no ready
+// endpoints has no backing Pods.
+func (c *Cache) ServiceBackingPods(namespace, name string) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	uids := c.endpointByService[namespace+"/"+name]
+	if len(uids) == 0 {
+		return nil
+	}
+
+	out := make([]string, len(uids))
+	copy(out, uids)
+	return out
+}
+
+// remove returns xs with every occurrence of v removed.
+func remove(xs []string, v string) []string {
+	out := xs[:0]
+	for _, x := range xs {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // ResolveServiceByIP returns the Service backing an IP.
@@ -500,6 +617,11 @@ func (c *Cache) ToKubernetesIdentity(pod *PodInfo) events.KubernetesIdentity {
 		PodIP:        pod.PodIP,
 		WorkloadKind: kind,
 		WorkloadName: name,
+		// Deleted was never propagated, so a consumer could not tell a live Pod
+		// from a tombstone -- a phantom node in a live topology. The record is
+		// deliberately retained for late events, which makes this flag the only
+		// way to distinguish the two.
+		Deleted: pod.Deleted,
 	}
 
 	// Labels are copied rather than aliased, so a caller cannot mutate the cache.
@@ -511,6 +633,97 @@ func (c *Cache) ToKubernetesIdentity(pod *PodInfo) events.KubernetesIdentity {
 	}
 
 	return id
+}
+
+// Service returns a copy of one Service, or nil when the cache never held it.
+//
+// A tombstone is returned like any other record: a consumer needs to see that
+// the Service existed and is gone, and returning nil for a deleted one would
+// make a delete indistinguishable from a miss.
+func (c *Cache) Service(namespace, name string) *ServiceInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	s, ok := c.services[namespace+"/"+name]
+	if !ok {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// EndpointSlice returns a copy of one EndpointSlice, or nil when absent.
+func (c *Cache) EndpointSlice(namespace, name string) *EndpointInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	e, ok := c.endpoints[namespace+"/"+name]
+	if !ok {
+		return nil
+	}
+	cp := *e
+	return &cp
+}
+
+// Pods returns a copy of every Pod the cache holds.
+//
+// It exists so a change-stream consumer can be brought up to date in one frame.
+// A stream that only carries future deltas cannot correct a consumer that
+// subscribed after the informer's initial LIST, and such a consumer has no way
+// to tell "the cluster is empty" from "I joined late" -- it would render a
+// confident, empty topology.
+//
+// The result is sorted by UID so two snapshots of the same state are byte
+// identical, which is what lets a consumer diff them. Tombstones are included:
+// a Pod that has been deleted is retained deliberately so a late event can
+// resolve, and omitting it here would make a snapshot disagree with the
+// lookups the same cache serves.
+func (c *Cache) Pods() []PodInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	out := make([]PodInfo, 0, len(c.byUID))
+	for _, p := range c.byUID {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out
+}
+
+// Services returns a copy of every Service the cache holds.
+func (c *Cache) Services() []ServiceInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	out := make([]ServiceInfo, 0, len(c.services))
+	for _, s := range c.services {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Namespace != out[j].Namespace {
+			return out[i].Namespace < out[j].Namespace
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// EndpointSlices returns a copy of every EndpointSlice the cache holds.
+func (c *Cache) EndpointSlices() []EndpointInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	out := make([]EndpointInfo, 0, len(c.endpoints))
+	for _, e := range c.endpoints {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Namespace != out[j].Namespace {
+			return out[i].Namespace < out[j].Namespace
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 // enforceBoundsLocked keeps the cache within its limits.

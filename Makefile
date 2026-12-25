@@ -131,6 +131,8 @@ verify-pins: ## Fail if a security-critical dependency drifted
 	check golang.org/x/sys v0.51.0; \
 	check golang.org/x/net v0.65.0; \
 	check sigs.k8s.io/yaml v1.6.0; \
+	check github.com/99designs/gqlgen v0.17.98; \
+	check github.com/coder/websocket v1.8.15; \
 	if [ $$fail -ne 0 ]; then \
 		echo; \
 		echo "A security-critical dependency drifted. See docs/IMPLEMENTATION_PLAN.md §5.3."; \
@@ -149,13 +151,58 @@ vulncheck: ## Run govulncheck against the dependency set
 	@PATH="$$(pwd)/$(BIN_DIR):$$PATH" govulncheck ./...
 
 .PHONY: verify
-verify: lint test verify-pins vulncheck ## Run every check
+verify: lint test verify-pins vulncheck ## Run every check (Go only, no Node)
+
+# --- UI ----------------------------------------------------------------------
+
+# The UI targets are deliberately separate from `verify`, which must stay
+# runnable without Node: the Go checks gate every PR and a Node toolchain
+# should not be a prerequisite for them.
+
+UI_DIR := ui
+
+.PHONY: ui-install
+ui-install: ## Install UI dependencies exactly as locked
+	cd $(UI_DIR) && npm ci --no-audit --no-fund
+
+.PHONY: ui-typecheck
+ui-typecheck: ## Typecheck the UI
+	cd $(UI_DIR) && npm run typecheck
+
+.PHONY: ui-build
+ui-build: ## Build the UI
+	cd $(UI_DIR) && npm run build
+
+.PHONY: ui-audit
+ui-audit: ## Fail on any HIGH or CRITICAL UI dependency advisory
+	@echo "==> npm audit (high+)"
+	@cd $(UI_DIR) && npm audit --audit-level=high
+
+.PHONY: ui-verify
+ui-verify: ui-typecheck ui-build ui-audit ## Run every UI check
+
+.PHONY: verify-all
+verify-all: verify ui-verify ## Run every Go and UI check
 
 # --- container ---------------------------------------------------------------
 
 .PHONY: docker
 docker: ## Build the sensor container image
-	docker build -t kubelium/sensor:$(VERSION) -f build/Dockerfile .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) \
+		-t kubelium/sensor:$(VERSION) -f build/Dockerfile .
+
+.PHONY: docker-all
+docker-all: ## Build every container image
+	docker build --build-arg GO_VERSION=$(GO_VERSION) \
+		-t kubelium/sensor:$(VERSION) -f build/Dockerfile .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) \
+		-t kubelium/trace-ingest:$(VERSION) -f build/Dockerfile.trace-ingest .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) \
+		-t kubelium/identity:$(VERSION) -f build/Dockerfile.identity .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) \
+		-t kubelium/graph-api:$(VERSION) -f build/Dockerfile.graph-api .
+	docker build \
+		-t kubelium/ui:$(VERSION) -f build/Dockerfile.ui .
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart
@@ -166,3 +213,4 @@ helm-lint: ## Lint the Helm chart
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf $(BIN_DIR)
+	rm -rf $(UI_DIR)/.next

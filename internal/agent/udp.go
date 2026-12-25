@@ -176,7 +176,10 @@ func (a *Agent) handleUDP(e *events.KernelEvent) {
 	}
 
 	if err := a.exp.Write(rec); err != nil {
+		a.metrics.ExportFailures.Inc()
 		a.log.Warn().Err(err).Msg("udp export failed")
+	} else {
+		a.metrics.EventsTotal.WithLabelValues(rec.EventType).Inc()
 	}
 }
 

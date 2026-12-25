@@ -4,21 +4,22 @@
  *
  * Included by kubelium.bpf.c (single translation unit).
  *
- * ONE program is provided:
+ * TWO programs are provided, ONE PER BUILD — never both:
  *
- *   kubelium_flw_accept  fexit/inet_csk_accept, 6.12+ signature.
- *                        (struct sock *sk, struct proto_accept_arg *arg)
- *                        -> struct sock *
+ *   kubelium_flw_accept         fexit/inet_csk_accept, 6.12+ signature.
+ *                               (struct sock *sk, struct proto_accept_arg *arg)
+ *                               -> struct sock *
  *
- * The accepted socket is the RETURN value. Verified: `ret` is either a valid
- * socket pointer (numerically > 4095) or NULL — there is no ERR_PTR range in
- * observed values.
+ *   kubelium_flw_accept_legacy  fexit/inet_csk_accept, pre-6.12 signature.
+ *                               (struct sock *sk, int flags, int *err, bool *kern)
+ *                               -> struct sock *
  *
- * PRE-6.12 KERNELS ARE NOT COVERED. The three fallback options were evaluated
- * and rejected on evidence; see the comment at the end of this file. On such a
- * kernel the loader reports tcp.accept UNAVAILABLE with a reason, and the rest
- * of the sensor runs normally. Userspace gates on a BTF probe for
- * struct proto_accept_arg; see internal/bpf/loader.go.
+ * Which one compiles is decided by KUBELIUM_HAVE_PROTO_ACCEPT_ARG, set from the
+ * target kernel's BTF at build time, so the two can never both attach.
+ *
+ * The accepted socket is the RETURN value in both. Verified: `ret` is either a
+ * valid socket pointer (numerically > 4095) or NULL — there is no ERR_PTR range
+ * in observed values.
  *
  * The accepting process is the CURRENT task at accept() time. It is NOT inferred
  * from an asynchronous state transition (PLAN.md §6.2).
@@ -97,8 +98,8 @@ static __always_inline void emit_accept(struct sock *sk, __s32 retval)
 		__builtin_memcpy(saddr, &s, sizeof(s));
 		__builtin_memcpy(daddr, &d, sizeof(d));
 	} else {
-		BPF_CORE_READ_INTO(saddr, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
-		BPF_CORE_READ_INTO(daddr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+		READ_IPV6(saddr, sk, __sk_common.skc_v6_rcv_saddr);
+		READ_IPV6(daddr, sk, __sk_common.skc_v6_daddr);
 	}
 
 	struct kubelium_event *e;
@@ -220,34 +221,92 @@ int BPF_PROG(kubelium_flw_accept, struct sock *sk, struct proto_accept_arg *arg,
 	return 0;
 }
 
+#else /* !KUBELIUM_HAVE_PROTO_ACCEPT_ARG */
+
+/*
+ * Pre-6.12 signature: (struct sock *sk, int flags, int *err, bool *kern)
+ *                     -> struct sock *
+ *
+ * VERIFIED against a real kernel, not guessed. Read from the BTF of
+ * 5.15.0-176-generic:
+ *
+ *   inet_csk_accept
+ *     returns: Pointer[target=Struct:"sock"]
+ *     [0] sk:    Pointer[target=Struct:"sock"]
+ *     [1] flags: Int:"int"[signed size=4]
+ *     [2] err:   Pointer[target=Int:"int"]
+ *     [3] kern:  Typedef:"bool"
+ *
+ * This program was previously NOT shipped, with the reasoning recorded at the
+ * end of this file: the older signature "could not be VERIFIED: only 6.12 was
+ * testable here", and shipping an unverifiable signature risks failing the
+ * WHOLE object load, which would leave nothing attached.
+ *
+ * That reasoning was sound and is now satisfied rather than overturned. A
+ * pre-6.12 kernel is available, so the signature is read from BTF rather than
+ * inferred. The risk the comment warned about -- a wrong guess taking down every
+ * program -- is what makes verification mandatory, not what makes the program
+ * impossible.
+ *
+ * The return value is the accepted socket, exactly as on 6.12, so the success
+ * test is identical. `err` is deliberately NOT consulted: on 6.12 arg->err read
+ * -22 on a SUCCESSFUL accept, so filtering on it rejected every accept. The same
+ * slot exists here and the same caution applies.
+ */
+SEC("fexit/inet_csk_accept")
+int BPF_PROG(kubelium_flw_accept_legacy, struct sock *sk, int flags, int *err,
+	     bool *kern, struct sock *ret)
+{
+	KUBELIUM_UNUSED(sk);
+	KUBELIUM_UNUSED(flags);
+	KUBELIUM_UNUSED(err);
+	KUBELIUM_UNUSED(kern);
+
+	if (!ret)
+		return 0; /* accept failed: no accepted socket exists */
+
+	emit_accept(ret, 0);
+	return 0;
+}
+
 #endif /* KUBELIUM_HAVE_PROTO_ACCEPT_ARG */
 
 /*
- * NO FALLBACK PROGRAM IS SHIPPED, and this is deliberate.
+ * WHY THE FALLBACK EXISTS NOW, AND WHY IT DID NOT BEFORE.
  *
- * Three alternatives were evaluated and rejected:
+ * The pre-6.12 variant was originally rejected for one reason: its signature
+ * could not be VERIFIED, because only 6.12 was testable when this was written.
+ * Shipping an unverifiable kernel signature would be inventing a capability
+ * (PLAN.md §27.4), and a wrong guess is not a graceful degradation — it fails
+ * the ENTIRE object load, so nothing attaches at all.
  *
- * 1. A pre-6.12 fexit variant with the older argument list. The older signature
- *    could not be VERIFIED: only 6.12 was testable here. Shipping an
- *    unverifiable kernel signature would be inventing a kernel capability
- *    (PLAN.md §27.4), and a wrong guess is not a graceful degradation — it fails
- *    the ENTIRE object load, so NOTHING attaches.
+ * That objection is now satisfied rather than argued away: the signature above
+ * was read from the BTF of a running 5.15 kernel. The cost of getting it wrong
+ * is unchanged and is precisely why it was verified first.
  *
- * 2. kretprobe/inet_csk_accept. Reading the return value needs PT_REGS_RC, which
+ * What made the gap expensive is worth recording. Without an accept hook the
+ * sensor cannot see an inbound connection AT ALL, so every direction field in
+ * the graph reads "unknown" or "outbound" and an inbound connection from the
+ * public internet — the single finding this surface exists to surface — is
+ * indistinguishable from an outbound one. Measured on a live k3s node: 244
+ * outbound flows, 0 inbound, while the node was serving SSH from the internet.
+ *
+ * Two alternatives remain rejected, for reasons that are unchanged:
+ *
+ * 1. kretprobe/inet_csk_accept. Reading the return value needs PT_REGS_RC, which
  *    expands to an architecture-specific pt_regs field (`ax` on x86,
  *    `regs[0]` on arm64). vmlinux.h is generated from a real kernel's BTF and
  *    is therefore architecture-specific, so a single header cannot satisfy both
  *    builds. Building for amd64 from an arm64-derived vmlinux.h fails with
  *    "no member named 'ax' in 'struct pt_regs'".
  *
- * 3. fexit/security_socket_accept, whose signature IS stable
+ * 2. fexit/security_socket_accept, whose signature IS stable
  *    (struct socket *sock, struct socket *newsock, int ret). Rejected on
  *    evidence: it fired 120/120 times with a non-NULL newsock and ret == 0,
  *    but newsock->sk read back as NULL on every invocation, so no accepted
  *    socket is reachable at that point. Emitting an event without endpoints
  *    would be worse than not emitting one.
  *
- * Therefore: on a kernel without struct proto_accept_arg, tcp.accept is
- * reported UNAVAILABLE with the reason, and the rest of the sensor runs
- * normally. An honest gap beats a fabricated one (PLAN.md §27.11).
+ * The two programs are mutually exclusive by construction: one is compiled per
+ * build via KUBELIUM_HAVE_PROTO_ACCEPT_ARG, so attaching both is impossible.
  */

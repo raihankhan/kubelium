@@ -33,6 +33,12 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "kubelium-sensor.serviceAccountName" . }}
+      # Stated on the Pod spec as well as the ServiceAccount.
+      #
+      # Relying on the ServiceAccount alone means a Pod created with a different
+      # account would silently mount a token the sensor must never have. The
+      # Pod-level setting is what actually governs this Pod.
+      automountServiceAccountToken: false
       # REQUIRED: eBPF reports init-namespace PIDs, so the sensor must see the
       # host PID namespace for /host/proc/<pid> to match.
       hostPID: {{ .Values.hostPID }}
@@ -137,6 +143,11 @@ spec:
               mountPath: {{ .Values.hostMounts.btf.mountPath }}
               readOnly: true
             {{- end }}
+            {{- if and (eq .Values.config.export.mode "push") .Values.config.export.push.tlsCertFile }}
+            - name: push-tls
+              mountPath: {{ dir .Values.config.export.push.tlsCertFile }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -167,6 +178,18 @@ spec:
           hostPath:
             path: {{ .Values.hostMounts.btf.hostPath }}
             type: Directory
+        {{- end }}
+        {{- /*
+          The sensor's CLIENT certificate, mounted read-only from a pre-created
+          Secret. It is what makes nodeName a verified fact rather than a claim
+          in the payload: a sensor that could name any node it likes could
+          corrupt another node's edges.
+        */}}
+        {{- if and (eq .Values.config.export.mode "push") .Values.config.export.push.tlsCertFile }}
+        - name: push-tls
+          secret:
+            secretName: {{ .Values.config.export.push.tlsSecretName | required "config.export.push.tlsSecretName is required when a client certificate is configured" }}
+            defaultMode: 0400
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

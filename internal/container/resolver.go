@@ -170,6 +170,10 @@ func (r *CgroupResolver) ResolveByCgroup(ctx context.Context, cgroupPath string)
 		ID:      parsed.ContainerID,
 		Runtime: parsed.Runtime,
 		PodUID:  parsed.PodUID,
+		// QoS comes from the cgroup path, so it survives when no Kubernetes API
+		// is available. It was parsed but discarded before there was a field to
+		// carry it.
+		QoS: parsed.QoS,
 	}
 
 	if r.meta == nil {
@@ -249,6 +253,22 @@ func (r *CgroupResolver) Stats() Stats {
 		LookupFailed: r.lookupFail,
 		Sandboxes:    r.sandboxes,
 	}
+}
+
+// HostUnit returns the systemd unit for a HOST process, or "" for a container.
+//
+// The record schema carries process.systemdUnit, and the cgroup path yields it
+// for free, but ResolveByCgroup returns ErrNotFound for a host process and the
+// unit was therefore never attached to a record. Without it, host traffic
+// (kubelet, containerd, the CNI) appears as an anonymous process in a topology
+// instead of as a named node, which is exactly the "everything gets
+// identified" requirement.
+func (r *CgroupResolver) HostUnit(cgroupPath string) string {
+	parsed := ParseCgroupPath(cgroupPath)
+	if parsed.IsContainer {
+		return ""
+	}
+	return parsed.SystemdUnit
 }
 
 // String renders an identity for diagnostics.

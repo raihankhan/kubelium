@@ -13,6 +13,7 @@ import (
 	"github.com/raihankhan/kubelium/internal/events"
 	"github.com/raihankhan/kubelium/internal/exporter"
 	"github.com/raihankhan/kubelium/internal/flow"
+	"github.com/raihankhan/kubelium/internal/process"
 )
 
 // FlowRecord is the exported shape of an aggregated flow.
@@ -43,6 +44,10 @@ type FlowRecord struct {
 	CgroupID       uint64                 `json:"cgroupId,omitempty"`
 	NetnsInum      uint32                 `json:"netnsInum,omitempty"`
 	IdentityStatus string                 `json:"identityStatus"`
+
+	// Truncated marks a flow evicted before its lifecycle completed, so the
+	// terminal record is incomplete. See exporter.Record.Truncated.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // toFlowRecord converts an internal flow to its exported form.
@@ -60,6 +65,7 @@ func toFlowRecord(f *flow.Flow) FlowRecord {
 		NetnsInum:        f.NetnsInum,
 		Process:          f.Process,
 		IdentityStatus:   string(f.IdentityStatus),
+		Truncated:        f.Truncated,
 	}
 
 	if !f.Source.IsZero() {
@@ -104,8 +110,15 @@ func familyName(f uint16) string {
 
 // buildFlowRecord converts an aggregated flow into an exportable record.
 //
-// A flow that has already been exported at its current state is suppressed by
-// the caller, so this only builds the shape.
+// The flow record carries the SAME enrichment as a raw observation: process
+// resolution, container identity and Kubernetes attribution. This is not
+// decoration. The flow record is the primary export when the raw stream is
+// disabled, so a flow record without attribution would silently drop the
+// container and Pod identity that is the sensor's entire purpose.
+//
+// Enrichment is best-effort throughout: an unavailable Kubernetes API or an
+// unrecognised cgroup layout yields a PARTIAL identity, never a wrong one and
+// never a dropped record (PLAN.md §3.4, §9).
 func (a *Agent) buildFlowRecord(f *flow.Flow) *exporter.Record {
 	if f == nil {
 		return nil
@@ -114,9 +127,15 @@ func (a *Agent) buildFlowRecord(f *flow.Flow) *exporter.Record {
 	rec := toFlowRecord(f)
 
 	out := &exporter.Record{
-		EventID:            rec.FlowID,
-		EventType:          "flow",
-		Timestamp:          rec.LastSeen,
+		EventID:   rec.FlowID,
+		EventType: "flow",
+		Timestamp: rec.LastSeen,
+		// FirstSeen is what lets a downstream window place a replayed record in
+		// the right bucket. Without it, a record delivered twice after a
+		// reconnect is indistinguishable from a fresh observation and the window
+		// double-counts it.
+		FirstSeen:          rec.FirstSeen,
+		ClusterID:          a.clusterID,
 		HostID:             a.hostID,
 		NodeName:           a.nodeName,
 		BootID:             a.bootID,
@@ -129,7 +148,53 @@ func (a *Agent) buildFlowRecord(f *flow.Flow) *exporter.Record {
 		State:              rec.State,
 		IdentityStatus:     rec.IdentityStatus,
 		IdentityConfidence: string(rec.IdentityStatus),
+		ObservationCount:   rec.ObservationCount,
+		StatesSeen:         rec.StatesSeen,
+		Truncated:          rec.Truncated,
 	}
+
+	// Resolve the process identity through procfs, exactly as the raw path
+	// does. The kernel fields on the flow are the starting point; procfs adds
+	// the executable path and cgroup path that container resolution needs.
+	ident := rec.Process
+	status := events.IdentityStatus(rec.IdentityStatus)
+	method := "kernel"
+
+	if ident.StartBoottime != 0 {
+		resolved, err := a.tracker.Resolve(ident.PID, ident.StartBoottime)
+		switch {
+		case err == nil:
+			ident = *resolved
+			status = events.IdentityResolved
+			method = "kernel+procfs"
+			if ident.ExePath == "" {
+				status = events.IdentityPartial
+				method = "kernel+procfs(no-exe)"
+			}
+			a.metrics.ProcessResolves.WithLabelValues("resolved").Inc()
+		case errors.Is(err, process.ErrProcessGone):
+			status = events.IdentityPartial
+			method = "kernel"
+			a.metrics.ProcessResolves.WithLabelValues("gone").Inc()
+		case errors.Is(err, process.ErrStartTimeMismatch):
+			// PID reuse: the PID now belongs to a different process, so the
+			// kernel fields stand alone rather than being replaced by a lookup
+			// that could describe the wrong process.
+			status = events.IdentityUnresolved
+			method = "pid-reuse-detected"
+			a.metrics.ProcessResolves.WithLabelValues("pid_reuse").Inc()
+		default:
+			status = events.IdentityPartial
+			method = "kernel"
+			a.metrics.ProcessResolves.WithLabelValues("error").Inc()
+		}
+	}
+
+	out.Process = ident
+	out.IdentityStatus = string(status)
+	out.ResolutionMethod = method
+
+	a.enrichIdentity(out, ident, &status, &method)
 
 	return out
 }
