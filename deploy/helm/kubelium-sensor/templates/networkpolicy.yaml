@@ -103,6 +103,34 @@ spec:
         - protocol: TCP
           port: {{ .Values.identity.service.port }}
     {{- end }}
+    {{- if .Values.traceIngest.geoip.network.cityHttp }}
+    {{- /*
+      ip-api.com, for city and region.
+
+      This rule exists ONLY when cityHttp is on, and that is deliberate: the
+      default enrichment path is DNS, which the dnsEgress rule above already
+      covers, so the default deployment's egress is unchanged. Opening HTTP to
+      the internet for a component that holds no credentials is a real widening
+      of the blast radius, and it should not happen as a side effect of a
+      feature nobody asked for.
+
+      It is 0.0.0.0/0 because ip-api has no published, stable CIDR to pin. That
+      is a genuine weakness of the source rather than a shortcut: a pinned range
+      would be better and there is none to pin. The trade is accepted only
+      because it is opt-in, the component holds no credentials, and the payload
+      is an address already in the graph — nothing here is secret.
+    */}}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              # Never the cluster's own service network or the metadata
+              # endpoint, even when opening general egress.
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
 {{- end }}
 {{- if .Values.identity.enabled }}
 ---

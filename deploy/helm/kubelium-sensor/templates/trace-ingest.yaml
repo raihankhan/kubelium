@@ -76,6 +76,21 @@ spec:
             - --geo-asn-db={{ .Values.traceIngest.geoip.mountPath }}/{{ .Values.traceIngest.geoip.asnKey }}
             {{- end }}
             {{- end }}
+            {{- /*
+              The network backend is independent of the database: it is the
+              default, and a deployment may run both — the database wins where
+              it has a record. Gating these on geoip.enabled would have made
+              the default deployment lose enrichment the moment someone enabled
+              a database alongside it.
+            */}}
+            - --geo-network={{ .Values.traceIngest.geoip.network.enabled }}
+            - --geo-city-http={{ .Values.traceIngest.geoip.network.cityHttp }}
+            {{- if gt (int .Values.traceIngest.geoip.network.workers) 0 }}
+            - --geo-network-workers={{ .Values.traceIngest.geoip.network.workers }}
+            {{- end }}
+            {{- if .Values.traceIngest.geoip.network.ipapiEndpoint }}
+            - --geo-ipapi-endpoint={{ .Values.traceIngest.geoip.network.ipapiEndpoint | quote }}
+            {{- end }}
           env:
             - name: GOMEMLIMIT
               value: {{ printf "%dMiB" (int .Values.traceIngest.memoryLimitMB) | quote }}

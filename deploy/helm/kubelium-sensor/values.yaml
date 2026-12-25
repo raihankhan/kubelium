@@ -373,6 +373,13 @@ traceIngest:
   # MaxMind requires a (free) account to download GeoLite2, so the chart can
   # neither ship nor fetch one.
   geoip:
+    # The offline MaxMind database is an OPT-IN upgrade and is disabled by
+    # default.
+    #
+    # It is disabled because MaxMind requires an account to download GeoLite2, so
+    # a deployment that has not provisioned one would otherwise get no
+    # enrichment at all. The network backend below covers that case and needs no
+    # secret; a database wins where it has a record.
     enabled: false
     # REQUIRED when enabled.
     secretName: ""
@@ -383,6 +390,46 @@ traceIngest:
     asnKey: GeoLite2-ASN.mmdb
     # Where the files are mounted inside the container.
     mountPath: /etc/kubelium/geoip
+
+    # The network backend, enabled by DEFAULT.
+    #
+    # ASN, organisation and country come from Team Cymru's DNS service, which
+    # travels the resolver the cluster already uses and has no rate limit worth
+    # designing around. A fresh install therefore gets enrichment without
+    # provisioning a database or a secret.
+    #
+    # Lookups are ASYNCHRONOUS: a cache hit returns immediately on the ingest hot
+    # path, and a miss enqueues without blocking record acceptance. A result
+    # appears on a later snapshot. This matters because a DNS timeout is
+    # seconds, and one unreachable resolver would otherwise turn an enrichment
+    # outage into a data-loss outage.
+    network:
+      enabled: true
+
+      # City and region over HTTP, from ip-api.com.
+      #
+      # Off by default for two reasons: it is rate-limited to 45 requests a
+      # minute without a key, and it needs an HTTP egress exception the sensor's
+      # NetworkPolicy deliberately does not grant. ASN and country over DNS are
+      # the fields that distinguish a known cloud provider from unfamiliar
+      # infrastructure; city is a refinement.
+      #
+      # NOTE: enabling this requires allowing egress to ip-api.com in the
+      # NetworkPolicy, or every lookup fails silently and the city stays empty.
+      cityHttp: false
+
+      # Concurrent lookups. 0 means the default (4).
+      #
+      # Small on purpose: the ip-api limit is per source address, so concurrency
+      # does not raise throughput for that half and only increases the chance of
+      # being throttled.
+      workers: 0
+
+      # Override the city endpoint, for ip-api's pro tier or a self-hosted
+      # equivalent. Must contain one %s for the address; a base URL without it
+      # would resolve every peer to the same fixed address, so it is rejected
+      # back to the default rather than trusted.
+      ipapiEndpoint: ""
 
   resources:
     requests:

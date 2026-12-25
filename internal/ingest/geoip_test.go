@@ -3,9 +3,13 @@
 package ingest
 
 import (
+	"context"
+	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
@@ -204,7 +208,7 @@ func TestCacheIsBounded(t *testing.T) {
 	t.Cleanup(func() { _ = e.Close() })
 
 	for i := 0; i < 64; i++ {
-		e.Lookup(netip.AddrFrom4([4]byte{10, byte(i>>8), byte(i), 1}))
+		e.Lookup(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}))
 	}
 
 	e.mu.RLock()
@@ -252,4 +256,98 @@ func TestEnrichExternalSkipsDNSNames(t *testing.T) {
 
 	n := enrichExternal(NodeRef{Key: "external:api.stripe.com", Kind: NodeExternal, Name: "api.stripe.com"}, e)
 	assert.Nil(t, n.Geo, "a DNS-named peer must not be attributed to one resolved address")
+}
+
+// TestNetworkFillsWhatTheDatabaseCannot is the fallback contract.
+//
+// A database record wins where it exists — it is authoritative and offline, and
+// overriding it with a third-party answer would make the same address resolve
+// differently depending on which backend happened to answer first. The network
+// path exists for the deployment with no database, and for the address the
+// database has never heard of.
+func TestNetworkFillsWhatTheDatabaseCannot(t *testing.T) {
+	// The fixture's City database has a record for 81.2.69.142 and none for
+	// 1.2.3.4, which is what makes this a real test of the fallback rather than
+	// of two backends agreeing.
+	net := newNetworkResolverForTest(
+		NetworkOptions{Logger: zerolog.Nop(), Workers: 1},
+		func(ctx context.Context, name string) ([]string, error) {
+			switch strings.ToLower(name) {
+			case "4.3.2.1.origin.asn.cymru.com":
+				return []string{"13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"}, nil
+			case "as13335.asn.cymru.com":
+				return []string{"13335 | US | arin | 2010-07-14 | CLOUDFLARENET - Cloudflare, Inc., US"}, nil
+			}
+			return nil, &net.DNSError{IsNotFound: true}
+		}, nil)
+	t.Cleanup(func() { _ = net.Close() })
+
+	e, err := NewEnricher(EnricherOptions{
+		CityDB:  "testdata/GeoLite2-City-Test.mmdb",
+		Network: &NetworkOptions{Logger: zerolog.Nop(), Workers: 1},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = e.Close() })
+	e.net = net
+
+	// An address the database does NOT know: the network fills it entirely.
+	unknown := waitForNet(t, e, netip.MustParseAddr("1.2.3.4"))
+	assert.Equal(t, uint(13335), unknown.ASN, "the network supplies what the database lacks")
+	assert.Equal(t, "AU", unknown.Country)
+
+	// An address the database DOES know: the database wins.
+	known := e.Lookup(netip.MustParseAddr("81.2.69.142"))
+	assert.Equal(t, "GB", known.Country, "a database record must not be overridden")
+}
+
+// TestNetworkOnlyEnricherWorks covers the default deployment: no database at
+// all, which is what a cluster without a MaxMind account gets.
+func TestNetworkOnlyEnricherWorks(t *testing.T) {
+	net := newNetworkResolverForTest(
+		NetworkOptions{Logger: zerolog.Nop(), Workers: 1},
+		func(ctx context.Context, name string) ([]string, error) {
+			if strings.EqualFold(name, "4.3.2.1.origin.asn.cymru.com") {
+				return []string{"13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"}, nil
+			}
+			return nil, &net.DNSError{IsNotFound: true}
+		}, nil)
+	t.Cleanup(func() { _ = net.Close() })
+
+	e, err := NewEnricher(EnricherOptions{
+		Network: &NetworkOptions{Logger: zerolog.Nop(), Workers: 1},
+	})
+	require.NoError(t, err, "network-only is a valid configuration, not an error")
+	require.NotNil(t, e)
+	t.Cleanup(func() { _ = e.Close() })
+	e.net = net
+
+	require.True(t, e.Enabled(), "a network-only enricher is enabled")
+
+	got := waitForNet(t, e, netip.MustParseAddr("1.2.3.4"))
+	assert.Equal(t, uint(13335), got.ASN)
+	assert.Equal(t, "AU", got.Country)
+}
+
+// TestNoDatabaseAndNoNetworkIsNil preserves the original contract.
+func TestNoDatabaseAndNoNetworkIsNil(t *testing.T) {
+	e, err := NewEnricher(EnricherOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, e, "nothing configured means enrichment disabled, not an error")
+}
+
+// waitForNet polls until the network backend has resolved an address.
+//
+// Lookup is asynchronous by design, so a test that wants a result has to wait
+// for a worker. Bounded so a broken resolver fails the test instead of hanging.
+func waitForNet(t *testing.T, e *Enricher, addr netip.Addr) GeoInfo {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := e.Lookup(addr); !got.IsZero() {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("address %s was never resolved by the network backend", addr)
+	return GeoInfo{}
 }

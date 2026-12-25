@@ -162,10 +162,10 @@ type Snapshot struct {
 	// workload (the owner chain walked to its top), which the raw pod record
 	// does not, and which is what a consumer needs in order to group pods by
 	// controller without reimplementing the walk.
-	Pods      []kubernetes.PodInfo      `json:"pods"`
+	Pods       []kubernetes.PodInfo        `json:"pods"`
 	Identities []events.KubernetesIdentity `json:"identities"`
-	Services  []kubernetes.ServiceInfo `json:"services"`
-	Endpoints []kubernetes.EndpointInfo `json:"endpoints"`
+	Services   []kubernetes.ServiceInfo    `json:"services"`
+	Endpoints  []kubernetes.EndpointInfo   `json:"endpoints"`
 
 	At time.Time `json:"at"`
 }

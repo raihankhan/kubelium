@@ -52,11 +52,30 @@ var (
 	tlsClientCAFile  string
 	tlsRequireClient bool
 
-	// geoCityDB and geoASNDB are paths to MaxMind databases. Both empty is the
-	// default and disables enrichment; see internal/ingest/geoip.go for why the
-	// database is mounted rather than baked into the image.
+	// geoCityDB and geoASNDB are paths to MaxMind databases.
+	//
+	// Both empty is the DEFAULT, and it no longer means "no enrichment": the
+	// network backend below covers it. A database is an OPT-IN upgrade for the
+	// deployment that has one, because MaxMind requires an account to download
+	// GeoLite2 — see internal/ingest/geoip.go for why the file is mounted rather
+	// than baked into the image, and internal/ingest/geoip_net.go for the
+	// network path.
 	geoCityDB string
 	geoASNDB  string
+
+	// geoNetwork enables the DNS/HTTP backend. On by default: it needs no
+	// database and no secret, so a fresh install gets ASN and country without
+	// provisioning anything.
+	geoNetwork bool
+	// geoCityHTTP enables the ip-api lookups, which are rate-limited to 45 a
+	// minute without a key. Off by default, so the default deployment needs only
+	// DNS egress.
+	geoCityHTTP bool
+	// geoNetworkWorkers bounds concurrent lookups.
+	geoNetworkWorkers int
+	// geoIPAPIEndpoint overrides the city endpoint, for the pro tier or a
+	// self-hosted equivalent.
+	geoIPAPIEndpoint string
 )
 
 func main() {
@@ -103,7 +122,15 @@ func rootCmd() *cobra.Command {
 	cmd.Flags().StringVar(&geoCityDB, "geo-city-db", "",
 		"path to a MaxMind City database (GeoLite2-City.mmdb / GeoIP2-City.mmdb); empty disables city enrichment")
 	cmd.Flags().StringVar(&geoASNDB, "geo-asn-db", "",
-		"path to a MaxMind ASN database (GeoLite2-ASN.mmdb / GeoIP2-ASN.mmdb); empty disables ASN enrichment")
+		"path to a MaxMind ASN database (GeoLite2-ASN.mmdb / GeoIP2-ASN.mmdb); empty disables database ASN enrichment")
+	cmd.Flags().BoolVar(&geoNetwork, "geo-network", true,
+		"resolve ASN/country over DNS (Team Cymru) when no database answers; needs no secret and no HTTP egress")
+	cmd.Flags().BoolVar(&geoCityHTTP, "geo-city-http", false,
+		"also resolve city/region over HTTP (ip-api.com, 45 req/min without a key); requires HTTP egress")
+	cmd.Flags().IntVar(&geoNetworkWorkers, "geo-network-workers", 0,
+		"concurrent network lookups; 0 means the default")
+	cmd.Flags().StringVar(&geoIPAPIEndpoint, "geo-ipapi-endpoint", "",
+		"override the city endpoint; must contain one %s for the address")
 	cmd.Flags().BoolVar(&tlsRequireClient, "tls-require-client-cert", false,
 		"refuse connections without a verified client certificate (requires --tls-client-ca-file)")
 
@@ -151,25 +178,53 @@ func run(cmd *cobra.Command, _ []string) error {
 			"and pods will show as unknown once the sensor loses its ClusterRole")
 	}
 
-	// GeoIP enrichment is OPTIONAL and off by default.
+	// GeoIP enrichment has two backends, and the DEFAULT needs neither a
+	// database nor a secret.
 	//
-	// A configured path that fails to open is fatal, deliberately: a typo would
-	// otherwise look exactly like "MaxMind has no data for any of these
-	// addresses", which is indistinguishable from a working deployment with an
-	// empty database. No path means no enrichment, which is honest and not an
-	// error.
-	enricher, err := ingest.NewEnricher(ingest.EnricherOptions{
+	// The network backend resolves ASN and country over DNS, which travels the
+	// resolver the cluster already uses and has no rate limit worth designing
+	// around. A MaxMind database is an OPT-IN upgrade that wins where it has a
+	// record: it is authoritative and offline, and overriding it with a
+	// third-party answer would make the same address resolve differently
+	// depending on which backend answered first.
+	//
+	// A configured database path that fails to open is still fatal,
+	// deliberately: a typo would otherwise look exactly like "MaxMind has no
+	// data for any of these addresses", which is indistinguishable from a
+	// working deployment with an empty database.
+	opts := ingest.EnricherOptions{
 		CityDB: geoCityDB,
 		ASNDB:  geoASNDB,
 		Logger: log,
-	})
+	}
+	if geoNetwork {
+		opts.Network = &ingest.NetworkOptions{
+			Logger:        log,
+			City:          geoCityHTTP,
+			Workers:       geoNetworkWorkers,
+			IPAPIEndpoint: geoIPAPIEndpoint,
+		}
+	}
+
+	enricher, err := ingest.NewEnricher(opts)
 	if err != nil {
 		return fmt.Errorf("geoip: %w", err)
 	}
+	switch {
+	case enricher == nil:
+		log.Info().Msg("geoip disabled: no database and no network backend")
+	case geoCityDB != "" || geoASNDB != "":
+		log.Info().
+			Bool("network_fallback", geoNetwork).
+			Bool("city_http", geoCityHTTP).
+			Msg("geoip: MaxMind database primary, network fallback for gaps")
+	default:
+		log.Info().
+			Bool("city_http", geoCityHTTP).
+			Msg("geoip: network only (no database configured)")
+	}
 	if enricher != nil {
 		defer func() { _ = enricher.Close() }()
-	} else {
-		log.Info().Msg("no geoip database configured; external peers are not enriched")
 	}
 
 	receiver := ingest.NewReceiver(store, log, maxBodyBytes, resolver, tlsRequireClient, enricher)
