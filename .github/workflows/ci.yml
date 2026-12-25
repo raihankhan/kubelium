@@ -289,6 +289,11 @@ jobs:
         # than after release.
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
         with:
+          # Pinned because the action's default (v0.65.0) now 404s: the git tag
+          # survives but the release assets were removed, so setup-trivy fails
+          # downloading the tarball and the scan is skipped rather than run.
+          # A scanner that silently does not scan is worse than no scanner.
+          version: v0.70.0
           image-ref: kubelium/${{ matrix.component.name }}:ci
           format: table
           exit-code: "1"

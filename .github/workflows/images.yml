@@ -125,6 +125,8 @@ jobs:
         # architectures rather than only the one the runner can execute.
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
         with:
+          # See ci.yml: the action's default version 404s and would skip the scan.
+          version: v0.70.0
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.component.name }}@${{ steps.build.outputs.digest }}
           format: table
           exit-code: "1"
