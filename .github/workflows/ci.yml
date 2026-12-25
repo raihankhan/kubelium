@@ -226,11 +226,19 @@ jobs:
       fail-fast: false
       matrix:
         component:
-          - { name: sensor, dockerfile: build/Dockerfile, go: true }
-          - { name: trace-ingest, dockerfile: build/Dockerfile.trace-ingest, go: true }
-          - { name: identity, dockerfile: build/Dockerfile.identity, go: true }
-          - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true }
-          - { name: ui, dockerfile: build/Dockerfile.ui, go: false }
+          # `user` is the account the image must run as, asserted below. The
+          # sensor is deliberately 0:0 -- loading BPF programs needs root on the
+          # kernels tested, and values.yaml documents it as the one unavoidable
+          # privilege -- so it cannot share the non-root gate the other four
+          # pass. Naming the expectation here rather than exempting the sensor
+          # keeps it under the same assertion: a regression that made a service
+          # root is still caught, and one that made the sensor drop root would
+          # fail too.
+          - { name: sensor, dockerfile: build/Dockerfile, go: true, user: "0:0" }
+          - { name: trace-ingest, dockerfile: build/Dockerfile.trace-ingest, go: true, user: "65532:65532" }
+          - { name: identity, dockerfile: build/Dockerfile.identity, go: true, user: "65532:65532" }
+          - { name: graph-api, dockerfile: build/Dockerfile.graph-api, go: true, user: "65532:65532" }
+          - { name: ui, dockerfile: build/Dockerfile.ui, go: false, user: "65532:65532" }
     steps:
       # This repository uses Git's SHA-256 object format, so every commit is 64
       # hex characters rather than 40 and actions/checkout cannot fetch it: it
@@ -308,13 +316,21 @@ jobs:
           echo "### ${{ matrix.component.name }}" >> "$GITHUB_STEP_SUMMARY"
           echo "image size: $((size / 1048576)) MB" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: non-root and read-only
-        # A regression that made the image run as root would pass every other
-        # check here. The distroless nonroot variants set USER 65532.
+      - name: runs as the expected user
+        # A regression that made a service image run as root would pass every
+        # other check here. The distroless nonroot variants set USER 65532; the
+        # sensor is expected to be root, for the reason given in the matrix.
+        #
+        # This step used to be named "non-root and read-only" but asserted
+        # neither for the sensor, and never asserted read-only at all: a root
+        # filesystem is read-only because the pod says so, not because the image
+        # does, so there is nothing in an image to inspect. The name claimed a
+        # guarantee the step did not provide.
         run: |
           user=$(docker image inspect kubelium/${{ matrix.component.name }}:ci --format '{{.Config.User}}')
-          if [ "$user" != "65532:65532" ] && [ "$user" != "nonroot" ]; then
-            echo "::error::image runs as '$user', expected 65532:65532"
+          want="${{ matrix.component.user }}"
+          if [ "$user" != "$want" ]; then
+            echo "::error::image runs as '$user', expected '$want'"
             exit 1
           fi
           echo "ok, runs as $user"

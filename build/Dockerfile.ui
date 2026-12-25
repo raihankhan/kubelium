@@ -37,11 +37,23 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # ── runtime ─────────────────────────────────────────────────────────────────
-# static-debian12 rather than a Node base image: it has no shell and no package
+# Distroless rather than a Node base image: it has no shell and no package
 # manager, so there is nothing for an attacker to pivot with, and the image is
 # a fraction of node:slim. Node itself is the only runtime dependency and the
 # standalone output's own server.js needs nothing else.
-FROM gcr.io/distroless/nodejs22-debian12:nonroot AS runtime
+#
+# debian13, not debian12, because the debian12 line is frozen and no longer
+# receives security updates. Its newest published build is 2026-02-14 and the
+# registry marks 2,616 of its 8,862 manifests deprecated, while debian13 was
+# rebuilt 2026-12-09. That gap is not theoretical: the debian12 image shipped
+# libssl3 3.0.18 and libc6 2.36-9+deb12u13, which trivy flags with 1 CRITICAL
+# and 7 HIGH -- all with fixes available that only exist in a newer Debian, so
+# no rebuild of this image could have cleared the gate. debian13 carries
+# libssl3t64 3.5.10 and libc6 2.41-12+deb13u6.
+#
+# The Node major is unchanged and the image still runs as 65532, so the only
+# behaviour difference is which libc and libssl the runtime links against.
+FROM gcr.io/distroless/nodejs22-debian13:nonroot AS runtime
 
 WORKDIR /app
 
