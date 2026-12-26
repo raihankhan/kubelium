@@ -8,6 +8,9 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/raihankhan/kubelium/internal/kubernetes"
 
 	"github.com/rs/zerolog"
 )
@@ -284,5 +287,51 @@ func TestReceiverIgnoresSelfHeaderWithoutNodeName(t *testing.T) {
 
 	if r.selfAddrs.Len() != 0 {
 		t.Error("recorded self addresses for a batch with no node name")
+	}
+}
+
+// TestSelfNodeIsNotOverwrittenByMirror is the regression for the second half of
+// this change.
+//
+// ResolveDest upgrades an unattributed private address to a pod or Service. A
+// node's own address is NOT unattributed, so without the guard a ClusterIP or
+// pod IP that happened to equal one of the node's addresses would be relabelled
+// and the self node would disappear from the graph.
+func TestSelfNodeIsNotOverwrittenByMirror(t *testing.T) {
+	res := resolveFixture(t, func(r *Resolver) {
+		// A ClusterIP that collides with the node's own address. This is the
+		// shape of the regression: without the guard the self node would be
+		// relabelled a Service.
+		r.cache.UpsertService(kubernetes.ServiceInfo{
+			Name: "colliding", Namespace: "prod", ClusterIP: "10.96.0.10",
+		})
+	})
+
+	selfNode := NodeRef{Key: "host:bm-54-39/self", Kind: NodeHost, Name: "bm-54-39/self", Node: "bm-54-39"}
+	got := res.ResolveDest(selfNode, "10.96.0.10", time.Now())
+
+	if got.Kind != NodeHost {
+		t.Errorf("self node was re-resolved to %q; the mirror cannot see the "+
+			"node's interfaces and must not overwrite the sensor's answer", got.Kind)
+	}
+	if got.Key != selfNode.Key {
+		t.Errorf("key changed to %q, want %q", got.Key, selfNode.Key)
+	}
+}
+
+// TestLANPeerStillUpgradesToService guards against the fix being too broad: the
+// guard must protect self nodes only, not disable resolution generally.
+func TestLANPeerStillUpgradesToService(t *testing.T) {
+	res := resolveFixture(t, func(r *Resolver) {
+		r.cache.UpsertService(kubernetes.ServiceInfo{
+			Name: "db", Namespace: "prod", ClusterIP: "10.96.0.10",
+		})
+	})
+
+	got := res.ResolveDest(NodeRef{Kind: NodeLANPeer, Name: "10.96.0.10"}, "10.96.0.10", time.Now())
+
+	if got.Kind != NodeService {
+		t.Errorf("kind = %q, want %q; the self guard must not disable resolution",
+			got.Kind, NodeService)
 	}
 }

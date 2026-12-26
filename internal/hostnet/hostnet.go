@@ -142,8 +142,19 @@ func Read(procRoot string) *Addrs {
 		out.set[addr.Unmap()] = struct{}{}
 	}
 
-	// /proc/1/net/if_inet6 is one line per IPv6 address, with the address as
-	// 32 hex nibbles and no separators.
+	// /proc/1/net/if_inet6 is one line per IPv6 address: 32 hex nibbles, a
+	// prefix length, scope flags, and the interface name.
+	//
+	// Link-local addresses are skipped. Every pod veth pair carries one, so
+	// including them would add 63 addresses on the reference node -- 63 pod
+	// interfaces, not the node -- and each would claim a pod's own address as
+	// the node's. That is the same over-broad-claim problem as taking every
+	// fib_trie address line, and link-local addresses are never routed between
+	// hosts, so they cannot be a meaningful peer to begin with.
+	//
+	// Measured on the reference node: 65 IPv6 addresses, of which 2 are
+	// non-link-local (the node's own on eno1 and ::1 on lo) and 63 are veth
+	// plumbing.
 	for _, line := range readLines(filepath.Join(procRoot, "1", "net", "if_inet6")) {
 		fields := strings.Fields(line)
 		if len(fields) < 1 {
@@ -151,6 +162,9 @@ func Read(procRoot string) *Addrs {
 		}
 		addr, err := parseNibbles(fields[0])
 		if err != nil {
+			continue
+		}
+		if addr.IsLinkLocalUnicast() {
 			continue
 		}
 		out.set[addr.Unmap()] = struct{}{}

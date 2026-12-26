@@ -111,11 +111,20 @@ func TestRoutedAddressesAreNotSelf(t *testing.T) {
 func TestIPv6IsRead(t *testing.T) {
 	a := Read(writeProc(t, realFibTrie, realIfInet6))
 
-	if !a.Contains(netip.MustParseAddr("fe80::1")) {
-		t.Error("link-local IPv6 address not recognised")
-	}
 	if !a.Contains(netip.MustParseAddr("fd7a:115c:a1e1::1")) {
 		t.Error("ULA IPv6 address not recognised")
+	}
+}
+
+// TestLinkLocalIPv6IsSkipped guards the over-broad claim: every pod veth pair
+// carries a link-local address, so including them would claim 63 pod interfaces
+// as the node's own on the reference node.
+func TestLinkLocalIPv6IsSkipped(t *testing.T) {
+	a := Read(writeProc(t, realFibTrie, realIfInet6))
+
+	if a.Contains(netip.MustParseAddr("fe80::1")) {
+		t.Error("link-local IPv6 address was admitted; every pod veth carries one, " +
+			"so this claims pod interfaces as the node's own")
 	}
 }
 

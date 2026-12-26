@@ -512,6 +512,27 @@ func (r *Resolver) withWorkload(n *NodeRef) {
 // guard only excludes what cannot be in the mirror at all: an empty address, or
 // a public one.
 func (r *Resolver) ResolveDest(n NodeRef, ip string, at time.Time) NodeRef {
+	// A destination the sensor identified as the node itself is never
+	// re-resolved.
+	//
+	// Decode made a positive identification from the node's own routing table.
+	// This function's job is to turn an UNATTRIBUTED private address into a pod
+	// or Service, and a node's own address is not unattributed. Upgrading it
+	// would be a regression: a ClusterIP or pod IP that happens to equal one of
+	// the node's own addresses would be relabelled, and the self node would
+	// vanish from the graph.
+	//
+	// The mirror cannot see the node's interfaces, so it has no way to reach the
+	// same conclusion -- which is why the sensor supplies the answer and this
+	// step must not overwrite it.
+	//
+	// NodeHost is the kind self-recognition uses, so this also protects the
+	// systemd-unit host nodes Decode produces. Those already carried no IP for
+	// the mirror to resolve, so the guard costs them nothing.
+	if n.Kind == NodeHost {
+		return n
+	}
+
 	// IMDS is never re-resolved. 169.254.169.254 is link-local, so it passes the
 	// private check below, and a cluster that happens to have a pod or Service on
 	// that address would turn the single most security-relevant endpoint in the
