@@ -47,6 +47,16 @@ type Receiver struct {
 	maxNodes int
 
 	nodeDrops uint64
+
+	// selfAddrs records each node's own addresses, learned from the
+	// X-Kubelium-Self-Addrs header on its batches.
+	//
+	// It is receiver-wide rather than per-request because the set is a property
+	// of the node and persists across batches, so a batch that arrives without
+	// the header still benefits from what earlier batches declared. The header
+	// is per-batch because that is where the sensor can attach it without
+	// changing the record format.
+	selfAddrs *SelfAddrs
 }
 
 // NewReceiver builds a receiver.
@@ -76,6 +86,7 @@ func NewReceiver(
 		maxBodyBytes:      maxBodyBytes,
 		nodes:             make(map[string]NodeRef, 1024),
 		maxNodes:          100000,
+		selfAddrs:         NewSelfAddrs(),
 	}
 }
 
@@ -122,6 +133,14 @@ func (r *Receiver) handleIngest(w http.ResponseWriter, req *http.Request) {
 		node = "unknown"
 	}
 
+	// Learn this node's own addresses from the header. An absent header leaves
+	// whatever earlier batches declared, so a sensor that stops sending it
+	// degrades to the previous classification rather than losing self-recognition
+	// on every batch.
+	if hdr := req.Header.Get("X-Kubelium-Self-Addrs"); hdr != "" && node != "unknown" {
+		r.selfAddrs.Set(node, ParseSelfAddrs(hdr))
+	}
+
 	sc := bufio.NewScanner(body)
 	// A single record can be a few KB; the default 64 KiB line limit is fine, but
 	// give headroom for a record with a long cgroup path.
@@ -135,7 +154,7 @@ func (r *Receiver) handleIngest(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		obs, src, dst, ok, err := Decode(line, r.resolver)
+		obs, src, dst, ok, err := DecodeWithSelf(line, r.resolver, r.selfAddrs)
 		if err != nil {
 			malformed++
 			continue

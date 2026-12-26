@@ -22,6 +22,7 @@ import (
 	"github.com/raihankhan/kubelium/internal/exporter"
 	"github.com/raihankhan/kubelium/internal/flow"
 	"github.com/raihankhan/kubelium/internal/health"
+	"github.com/raihankhan/kubelium/internal/hostnet"
 	"github.com/raihankhan/kubelium/internal/kubernetes"
 	"github.com/raihankhan/kubelium/internal/process"
 )
@@ -218,6 +219,26 @@ func New(opts Options) (*Agent, error) {
 			return nil, fmt.Errorf("push exporter tls: %w", terr)
 		}
 
+		// The node's own addresses, read once from the host procfs. They travel
+		// as a header so the receiver can tell the node from a LAN peer; see
+		// PushConfig.SelfAddrs for why the CNI gateway otherwise becomes the
+		// largest edge in the graph.
+		//
+		// Read from procfs rather than net.InterfaceAddrs because the sensor
+		// runs with hostPID but not hostNetwork, so its own netns holds the
+		// pod's addresses and would answer the wrong question. An unreadable
+		// procfs yields an empty list, which degrades to the old behaviour
+		// rather than failing startup.
+		selfAddrs := hostnet.Read(opts.Config.Paths.ProcFS)
+		var selfAddrList []string
+		for _, a := range selfAddrs.All() {
+			selfAddrList = append(selfAddrList, a.String())
+		}
+		if len(selfAddrList) > 0 {
+			log.Info().Int("addresses", len(selfAddrList)).
+				Msg("node self-addresses resolved; self traffic will not appear as LAN peers")
+		}
+
 		p, perr := exporter.NewPush(exporter.PushConfig{
 			Endpoint:       opts.Config.Export.Push.Endpoint,
 			QueueBytes:     opts.Config.Export.Push.QueueBytes,
@@ -225,6 +246,7 @@ func New(opts Options) (*Agent, error) {
 			RequestTimeout: opts.Config.Export.Push.RequestTimeout.Duration(),
 			TLS:            tlsCfg,
 			NodeName:       opts.Config.Agent.NodeName,
+			SelfAddrs:      selfAddrList,
 		}, log)
 		if perr != nil {
 			return nil, fmt.Errorf("push exporter: %w", perr)

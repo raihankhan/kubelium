@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,20 @@ type PushConfig struct {
 	// NodeName is sent as a header so the receiver can attribute records even
 	// before parsing them, and so a misconfigured sensor is obvious in logs.
 	NodeName string
+
+	// SelfAddrs are the node's own IP addresses, sent as a header so the
+	// receiver can tell "this address is the node itself" from "this address is
+	// another machine on the LAN".
+	//
+	// Without it the node's own addresses are drawn as peers: on a default k3s
+	// node the CNI bridge gateway (10.42.0.1) becomes a LAN peer, and because
+	// every pod routes through it, the largest edge in the graph becomes the
+	// node talking to its own bridge. Measured: 1,618 flows.
+	//
+	// A header rather than a per-record field because it is a property of the
+	// node, not of a flow, and repeating it on every record would add bytes to
+	// a stream that ships at roughly 5,900 records a second.
+	SelfAddrs []string
 }
 
 // Push ships records to an HTTP endpoint as NDJSON.
@@ -286,6 +301,9 @@ func (p *Push) deliver(body []byte, records int) error {
 	req.Header.Set("User-Agent", "kubelium-sensor")
 	if p.cfg.NodeName != "" {
 		req.Header.Set("X-Kubelium-Node", p.cfg.NodeName)
+	}
+	if len(p.cfg.SelfAddrs) > 0 {
+		req.Header.Set("X-Kubelium-Self-Addrs", strings.Join(p.cfg.SelfAddrs, ","))
 	}
 	req.ContentLength = int64(len(body))
 
