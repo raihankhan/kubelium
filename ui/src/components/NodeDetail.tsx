@@ -105,6 +105,102 @@ export function NodeDetail({ node, level, onClose }: NodeDetailProps) {
       </div>
 
       {/*
+        Where an external peer is, and who owns it.
+
+        This section did not exist, which is why enrichment looked broken from
+        the UI even though it worked: the server was resolving ASN, organisation
+        and country for every external address, and the canvas card drew them as
+        badges, but a reader who clicked a node to find out more got a panel with
+        Identity, Containers, Labels and Processes and no location anywhere in
+        it. The card badge is 10px type truncated to the card's width, so the
+        one field it cannot fit -- city and region -- was reachable only by
+        hovering a badge, which is not discoverable.
+
+        So this is where the full answer lives. The badge stays the at-a-glance
+        signal; this is the detail.
+
+        Absent geo renders an explicit "not enriched" note rather than nothing.
+        On the canvas, nothing is right -- a placeholder chip would imply a
+        missing value for every node, and most deployments have no database. In
+        a panel the reader opened on purpose, silence reads as a bug, and the
+        note also says which backend is answering so an operator can tell a
+        lookup failure from an unconfigured one.
+      */}
+      {node.kind === "EXTERNAL" ? (
+        <div className="panel__section">
+          <h3 className="panel__heading">Location and network</h3>
+          {node.geo &&
+          (node.geo.asn ||
+            node.geo.asOrg ||
+            node.geo.country ||
+            node.geo.city) ? (
+            <>
+              <dl className="panel__dl">
+                {node.geo.asOrg ? (
+                  <>
+                    <dt className="panel__dt">Organisation</dt>
+                    <dd className="panel__dd">{node.geo.asOrg}</dd>
+                  </>
+                ) : null}
+
+                {node.geo.asn ? (
+                  <>
+                    <dt className="panel__dt">ASN</dt>
+                    <dd className="panel__dd panel__dd--mono">
+                      AS{node.geo.asn}
+                    </dd>
+                  </>
+                ) : null}
+
+                {node.geo.country || node.geo.countryName ? (
+                  <>
+                    <dt className="panel__dt">Country</dt>
+                    <dd className="panel__dd">
+                      {node.geo.countryName ?? node.geo.country}
+                      {node.geo.countryName && node.geo.country
+                        ? ` (${node.geo.country})`
+                        : ""}
+                    </dd>
+                  </>
+                ) : null}
+
+                {node.geo.region ? (
+                  <>
+                    <dt className="panel__dt">Region</dt>
+                    <dd className="panel__dd">{node.geo.region}</dd>
+                  </>
+                ) : null}
+
+                {node.geo.city ? (
+                  <>
+                    <dt className="panel__dt">City</dt>
+                    <dd className="panel__dd">{node.geo.city}</dd>
+                  </>
+                ) : null}
+              </dl>
+              {/*
+                Coordinates are deliberately never shown, even if a future
+                server sent them: MaxMind warns against using them to identify
+                an address, and a security surface that renders a map pin
+                invites exactly that.
+              */}
+              <p className="panel__note">
+                {node.geo.city
+                  ? "City and region come from an ip-api.com lookup; ASN, organisation and country come from Team Cymru's DNS service."
+                  : "ASN, organisation and country come from Team Cymru's DNS service. City and region need the ip-api.com lookup, which is off unless it is enabled."}
+              </p>
+            </>
+          ) : (
+            <p className="panel__note">
+              Not enriched. ASN and country resolve over Team Cymru DNS and
+              appear once a worker has answered; a lookup that fails or is
+              rate-limited is cached as a miss, so this is not permanent.
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {/*
         Containers.
 
         The image is the answer to "what is actually running", which a process
