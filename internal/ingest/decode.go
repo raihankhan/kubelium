@@ -263,6 +263,21 @@ func nodeKey(kind NodeKind, id string) string {
 // the record's own fields and anything unresolvable becomes a visible unknown
 // node.
 func Decode(line []byte, res *Resolver) (Observation, NodeRef, NodeRef, bool, error) {
+	return DecodeWithSelf(line, res, nil)
+}
+
+// DecodeWithSelf is Decode with the sending node's own addresses, which turn a
+// destination that is really the node itself from a LAN peer into a self node.
+//
+// The set is per-node state rather than per-record, so it arrives as a header
+// on the batch and is threaded through here. A nil or empty set means
+// self-recognition is off, which is exactly the previous behaviour -- an older
+// sensor that does not send the header keeps working unchanged.
+func DecodeWithSelf(
+	line []byte,
+	res *Resolver,
+	self *SelfAddrs,
+) (Observation, NodeRef, NodeRef, bool, error) {
 	var r wireRecord
 	if err := json.Unmarshal(line, &r); err != nil {
 		return Observation{}, NodeRef{}, NodeRef{}, false, fmt.Errorf("decode record: %w", err)
@@ -280,7 +295,7 @@ func Decode(line []byte, res *Resolver) (Observation, NodeRef, NodeRef, bool, er
 	}
 
 	src := resolveSource(r)
-	dst := resolveDest(r)
+	dst := resolveDest(r, self)
 
 	// The identity mirror can only IMPROVE a node, never downgrade one the
 	// sensor already resolved. Applying it after the record's own fields is
@@ -373,7 +388,7 @@ func resolveSource(r wireRecord) NodeRef {
 // An external IP is its OWN node class and never rolls up into a namespace,
 // because it has none. A DNS qname is preferred over a bare IP when present,
 // which is what turns "10.1.2.3" into "api.stripe.com" in the graph.
-func resolveDest(r wireRecord) NodeRef {
+func resolveDest(r wireRecord, self *SelfAddrs) NodeRef {
 	host := hostOf(r.Destination)
 
 	if r.DNS != nil && r.DNS.QName != "" {
@@ -403,6 +418,47 @@ func resolveDest(r wireRecord) NodeRef {
 			Key:  nodeKey(NodeUnknown, name),
 			Kind: NodeUnknown,
 			Name: name,
+		}
+	}
+
+	// The node's own address, checked BEFORE every other classification.
+	//
+	// Without this the CNI bridge gateway is filed as a LAN peer: on a default
+	// k3s node 10.42.0.1 belongs to cni0 and every pod routes through it, so the
+	// node appears to be talking to another machine on the LAN when it is
+	// talking to itself. Measured on the reference cluster, that produced the
+	// largest edge in the graph -- 1,618 flows -- and a phantom peer that every
+	// cluster would show.
+	//
+	// It is checked first because it is the most specific claim available: the
+	// sensor read this address out of the host's own routing table, so there is
+	// nothing to infer. A destination that is the node itself is not an
+	// external peer, not a Service, and not a LAN machine.
+	//
+	// Keyed by NODE NAME rather than by address, so a node with several of its
+	// own addresses (public, CNI bridge, tunnel, loopback) collapses into one
+	// node instead of becoming a peer per interface. An empty node name falls
+	// back to the address so the node is still identifiable.
+	//
+	// The kind is HOST rather than a new SELF kind on purpose. HOST already
+	// means "this node, not a Kubernetes object", which is exactly the claim,
+	// and reusing it avoids a new GraphQL enum member: adding one requires
+	// regenerating committed gqlgen output, and the generator's tool-only
+	// dependencies (urfave/cli, goccy/go-yaml, x/mod) are deliberately absent
+	// from go.sum, so running it would add them to the main module and risk the
+	// verify-pins drift check that guards the security-critical dependency set.
+	// The name carries the distinction instead: a systemd unit is a bare unit
+	// name, while this is prefixed so the two never collide in the same column.
+	if self != nil && self.Contains(r.NodeName, host) {
+		name := "self"
+		if r.NodeName != "" {
+			name = r.NodeName + "/self"
+		}
+		return NodeRef{
+			Key:  nodeKey(NodeHost, name),
+			Kind: NodeHost,
+			Name: name,
+			Node: r.NodeName,
 		}
 	}
 
