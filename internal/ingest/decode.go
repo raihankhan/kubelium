@@ -320,7 +320,7 @@ func normalizeContainerID(id string) string {
 // the record's own fields and anything unresolvable becomes a visible unknown
 // node.
 func Decode(line []byte, res *Resolver) (Observation, NodeRef, NodeRef, bool, error) {
-	return DecodeWithSelf(line, res, nil)
+	return DecodeWithSelf(line, res, nil, "")
 }
 
 // DecodeWithSelf is Decode with the sending node's own addresses, which turn a
@@ -334,6 +334,7 @@ func DecodeWithSelf(
 	line []byte,
 	res *Resolver,
 	self *SelfAddrs,
+	nodeName string,
 ) (Observation, NodeRef, NodeRef, bool, error) {
 	var r wireRecord
 	if err := json.Unmarshal(line, &r); err != nil {
@@ -351,8 +352,21 @@ func DecodeWithSelf(
 		return Observation{}, NodeRef{}, NodeRef{}, false, err
 	}
 
+	// The node name from the BATCH HEADER, falling back to the record's own.
+	//
+	// The record often has none: the sensor's flow record carries no nodeName
+	// field, because the name is a property of the batch rather than of a flow
+	// and repeating it per record would add bytes to a stream shipping at
+	// roughly 5,900 records a second. Reading only r.NodeName therefore looked up
+	// a per-node value under an empty key and silently missed every time -- which
+	// is what made the ephemeral-range fix appear not to work while the unit test
+	// passed, because the test fixture set nodeName on the record.
+	if nodeName == "" {
+		nodeName = r.NodeName
+	}
+
 	src := resolveSource(r)
-	dst := resolveDest(r, self)
+	dst := resolveDest(r, self, nodeName)
 
 	// The identity mirror can only IMPROVE a node, never downgrade one the
 	// sensor already resolved. Applying it after the record's own fields is
@@ -384,7 +398,7 @@ func DecodeWithSelf(
 			// The node's real client-port range, so client ports collapse
 			// against its configuration rather than a default it may not use.
 			// 0 means unknown and falls back inside ClassifyPortInRange.
-			DstPort: ClassifyPortInRange(portOf(r.Destination), self.EphemeralFrom(r.NodeName)),
+			DstPort: ClassifyPortInRange(portOf(r.Destination), self.EphemeralFrom(nodeName)),
 		},
 		FlowID:    r.EventID,
 		At:        at,
@@ -462,7 +476,7 @@ func resolveSource(r wireRecord) NodeRef {
 // An external IP is its OWN node class and never rolls up into a namespace,
 // because it has none. A DNS qname is preferred over a bare IP when present,
 // which is what turns "10.1.2.3" into "api.stripe.com" in the graph.
-func resolveDest(r wireRecord, self *SelfAddrs) NodeRef {
+func resolveDest(r wireRecord, self *SelfAddrs, nodeName string) NodeRef {
 	host := hostOf(r.Destination)
 
 	if r.DNS != nil && r.DNS.QName != "" {
@@ -523,16 +537,16 @@ func resolveDest(r wireRecord, self *SelfAddrs) NodeRef {
 	// verify-pins drift check that guards the security-critical dependency set.
 	// The name carries the distinction instead: a systemd unit is a bare unit
 	// name, while this is prefixed so the two never collide in the same column.
-	if self != nil && self.Contains(r.NodeName, host) {
+	if self != nil && self.Contains(nodeName, host) {
 		name := "self"
-		if r.NodeName != "" {
-			name = r.NodeName + "/self"
+		if nodeName != "" {
+			name = nodeName + "/self"
 		}
 		return NodeRef{
 			Key:  nodeKey(NodeHost, name),
 			Kind: NodeHost,
 			Name: name,
-			Node: r.NodeName,
+			Node: nodeName,
 		}
 	}
 
