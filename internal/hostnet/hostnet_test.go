@@ -202,7 +202,7 @@ func TestOnceReadsOnlyOnce(t *testing.T) {
 // between 10000 and 32767 as its own edge.
 func TestEphemeralRangeIsReadFromProcfs(t *testing.T) {
 	dir := t.TempDir()
-	netDir := filepath.Join(dir, "sys", "net", "ipv4")
+	netDir := filepath.Join(dir, "1", "sys", "net", "ipv4")
 	if err := os.MkdirAll(netDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestEphemeralRangeFallsBackToDefault(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			netDir := filepath.Join(dir, "sys", "net", "ipv4")
+			netDir := filepath.Join(dir, "1", "sys", "net", "ipv4")
 			if err := os.MkdirAll(netDir, 0o755); err != nil {
 				t.Fatalf("mkdir: %v", err)
 			}
@@ -251,5 +251,42 @@ func TestEphemeralRangeFallsBackToDefault(t *testing.T) {
 				t.Errorf("got %+v, want the default %+v", got, DefaultEphemeralRange)
 			}
 		})
+	}
+}
+
+// TestEphemeralRangeReadsHostNetnsNotPodNetns is the regression for the bug that
+// made the deployed fix silently do nothing.
+//
+// /proc/sys/net is per network namespace, and the sensor runs with hostPID but
+// NOT hostNetwork. Reading /host/proc/sys/net/... therefore resolved in the
+// SENSOR's netns and returned 32768-60999 while the host used 10000-65000. The
+// read succeeded and returned the wrong answer, which is why every unit test
+// passed and the deployed graph never changed.
+func TestEphemeralRangeReadsHostNetnsNotPodNetns(t *testing.T) {
+	dir := t.TempDir()
+
+	// The pod's own netns view, at the bare sys path. If the reader regressed to
+	// that path this is what it would return.
+	podDir := filepath.Join(dir, "sys", "net", "ipv4")
+	if err := os.MkdirAll(podDir, 0o755); err != nil {
+		t.Fatalf("mkdir pod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(podDir, "ip_local_port_range"), []byte("32768\t60999\n"), 0o644); err != nil {
+		t.Fatalf("write pod: %v", err)
+	}
+
+	// The host's view, reached through PID 1.
+	hostDir := filepath.Join(dir, "1", "sys", "net", "ipv4")
+	if err := os.MkdirAll(hostDir, 0o755); err != nil {
+		t.Fatalf("mkdir host: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hostDir, "ip_local_port_range"), []byte("10000\t65000\n"), 0o644); err != nil {
+		t.Fatalf("write host: %v", err)
+	}
+
+	got := ReadEphemeralRange(dir)
+	if got.Low != 10000 {
+		t.Errorf("low = %d, want 10000 (the HOST netns); reading the pod's netns "+
+			"returns %d and silently defeats the collapse", got.Low, 32768)
 	}
 }
