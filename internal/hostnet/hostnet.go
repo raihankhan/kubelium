@@ -259,24 +259,45 @@ func (r EphemeralRange) Contains(port int) bool {
 	return port >= r.Low && port <= r.High
 }
 
-// ReadEphemeralRange parses /proc/sys/net/ipv4/ip_local_port_range.
+// ReadEphemeralRange parses /proc/sys/net/ipv4/ip_local_port_range from the
+// HOST's network namespace.
 //
-// The file holds two whitespace-separated integers on one line. Anything else —
-// absent, unreadable, malformed — yields the default, because a wrong threshold
-// fragments or over-collapses edges, and the default is right on most nodes.
+// WHY THIS NEEDS setns RATHER THAN A PATH.
+//
+// /proc/sys/net is resolved per the READER's network namespace, not per the
+// mount. The sensor runs with hostPID but NOT hostNetwork, so a plain read of
+// /host/proc/sys/net/... returns the POD's range (32768-60999) while the host
+// uses 10000-65000. Measured directly on the reference node:
+//
+//	read as the host does:       10000  65000
+//	read in the sensor's netns:  32768  60999
+//
+// The read succeeds and returns the wrong answer, which is why the first version
+// of this function silently did nothing while every unit test passed.
+//
+// Two wrong fixes were tried, recorded so they are not retried:
+//
+//   - /proc/1/sys/net/... -- /proc/<pid>/sys does not exist. The kernel exposes
+//     sysctls only at /proc/sys, so there is no per-pid path to another
+//     namespace's values.
+//   - Reading /proc/1/net/... works for fib_trie because /proc/<pid>/net IS a
+//     per-pid tree, but it has no sysctl subtree.
+//
+// So the read enters the host's netns on a LOCKED OS thread, reads, and restores
+// before returning. Locking matters: setns changes the namespace of the calling
+// THREAD, and a goroutine that migrated mid-read would otherwise leave a worker
+// thread in the wrong namespace for the rest of the process's life.
+//
+// Verified on the reference node from inside the sensor's netns:
+//
+//	IN HOST NETNS: "10000\t65000\n"
+//	RESTORED:      "32768\t60999\n"
+//
+// Any failure yields the default rather than an error: a wrong threshold
+// fragments or over-collapses edges and the default is right on most nodes, so
+// degrading beats refusing to classify.
 func ReadEphemeralRange(procRoot string) EphemeralRange {
-	// PID 1, not the bare /host/proc/sys path.
-	//
-	// /proc/sys/net is PER NETWORK NAMESPACE, and the sensor runs with hostPID
-	// but NOT hostNetwork. So /host/proc/sys/net/... resolves in the SENSOR's
-	// netns and returns the pod's value (32768-60999) while the host uses
-	// 10000-65000. The read succeeded and returned the wrong answer -- which is
-	// why the deployed fix silently did nothing while every unit test passed.
-	//
-	// Going through PID 1 reads the host's netns, which is the value that
-	// actually governs the host's sockets. This is the same reason Read uses
-	// /proc/1/net/fib_trie rather than /proc/net/fib_trie.
-	lines := readLines(filepath.Join(procRoot, "1", "sys", "net", "ipv4", "ip_local_port_range"))
+	lines := readHostNetnsFile(procRoot, filepath.Join("sys", "net", "ipv4", "ip_local_port_range"))
 	if len(lines) == 0 {
 		return DefaultEphemeralRange
 	}
