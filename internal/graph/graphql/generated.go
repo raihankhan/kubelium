@@ -68,10 +68,10 @@ type ComplexityRoot struct {
 	EdgeProcess struct {
 		Comm     func(childComplexity int) int
 		ExePath  func(childComplexity int) int
-		Flows    func(childComplexity int) int
 		Image    func(childComplexity int) int
 		LastSeen func(childComplexity int) int
 		Pid      func(childComplexity int) int
+		Records  func(childComplexity int) int
 	}
 
 	Finding struct {
@@ -324,12 +324,6 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.EdgeProcess.ExePath(childComplexity), true
-	case "EdgeProcess.flows":
-		if e.ComplexityRoot.EdgeProcess.Flows == nil {
-			break
-		}
-
-		return e.ComplexityRoot.EdgeProcess.Flows(childComplexity), true
 	case "EdgeProcess.image":
 		if e.ComplexityRoot.EdgeProcess.Image == nil {
 			break
@@ -348,6 +342,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.EdgeProcess.Pid(childComplexity), true
+	case "EdgeProcess.records":
+		if e.ComplexityRoot.EdgeProcess.Records == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.Records(childComplexity), true
 
 	case "Finding.detail":
 		if e.ComplexityRoot.Finding.Detail == nil {
@@ -837,8 +837,8 @@ func (ec *executionContext) childFields_EdgeProcess(ctx context.Context, field g
 		return ec.fieldContext_EdgeProcess_exePath(ctx, field)
 	case "image":
 		return ec.fieldContext_EdgeProcess_image(ctx, field)
-	case "flows":
-		return ec.fieldContext_EdgeProcess_flows(ctx, field)
+	case "records":
+		return ec.fieldContext_EdgeProcess_records(ctx, field)
 	case "lastSeen":
 		return ec.fieldContext_EdgeProcess_lastSeen(ctx, field)
 	}
@@ -1837,16 +1837,16 @@ func (ec *executionContext) fieldContext_EdgeProcess_image(_ context.Context, fi
 	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "String")
 }
 
-func (ec *executionContext) _EdgeProcess_flows(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+func (ec *executionContext) _EdgeProcess_records(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
 		ec.OperationContext,
 		field,
 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return ec.fieldContext_EdgeProcess_flows(ctx, field)
+			return ec.fieldContext_EdgeProcess_records(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.Flows, nil
+			return obj.Records, nil
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v int) graphql.Marshaler {
@@ -1856,7 +1856,7 @@ func (ec *executionContext) _EdgeProcess_flows(ctx context.Context, field graphq
 		true,
 	)
 }
-func (ec *executionContext) fieldContext_EdgeProcess_flows(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+func (ec *executionContext) fieldContext_EdgeProcess_records(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "Int")
 }
 
@@ -4508,8 +4508,8 @@ func (ec *executionContext) _EdgeProcess(ctx context.Context, sel ast.SelectionS
 			if out.Values[i] == graphql.RequiredNull {
 				out.Invalids++
 			}
-		case "flows":
-			out.Values[i] = ec._EdgeProcess_flows(ctx, field, obj)
+		case "records":
+			out.Values[i] = ec._EdgeProcess_records(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}

@@ -184,7 +184,19 @@ export interface EdgeProcess {
    * first image. The container list in the node drawer is authoritative.
    */
   image: string | null;
-  flows: number;
+  /**
+   * Records this executable contributed to the edge.
+   *
+   * NOT a flow count. A flow emits several kernel events, so this over-counts by
+   * that factor — but it can also under-count, because `connections` counts
+   * every flow while this counts only records that carried a process. Measured
+   * live: 119 connections against 8 records on one edge. Different denominators,
+   * so a ratio between them is meaningless rather than merely inflated.
+   *
+   * Useful for ranking: an executable contributing far more records opened far
+   * more connections.
+   */
+  records: number;
   lastSeen: string;
 }
 

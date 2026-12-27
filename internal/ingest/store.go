@@ -214,12 +214,19 @@ type EdgeProcess struct {
 	// forty images, and the image reference is what tells an operator whether
 	// this is the CVE-affected version.
 	Image string `json:"image,omitempty"`
-	// Flows counts how many distinct flows this executable opened on the edge.
+	// Records counts how many RECORDS this executable contributed to the edge.
 	//
-	// Counted rather than inferred from presence, because an executable that
-	// opened one flow and one that opened four thousand are both "present", and
-	// the difference is the whole question when deciding what to investigate.
-	Flows uint64 `json:"flows"`
+	// Deliberately not called Flows. A flow emits several kernel events, so this
+	// over-counts by that factor -- but worse, it can also UNDER-count, because
+	// Connections counts every flow while this counts only records that carried
+	// a process. Measured live: 119 connections against 8 records on one edge.
+	// The two therefore have different denominators, and a ratio between them is
+	// meaningless rather than merely inflated.
+	//
+	// It is still useful for ranking: an executable that contributed far more
+	// records than another opened far more connections, which is the comparison
+	// an operator actually wants.
+	Records uint64 `json:"records"`
 	// LastSeen is when this executable was last observed on the edge.
 	LastSeen time.Time `json:"lastSeen"`
 }
@@ -515,11 +522,7 @@ func addEdgeProcess(st *EdgeStats, p ProcessRef, image string, at time.Time) {
 		if at.After(st.Processes[i].LastSeen) {
 			st.Processes[i].LastSeen = at
 		}
-		// Counting per observation would inflate by ~11x, the same trap
-		// Connections documents. One observation per flow is the honest unit, and
-		// the caller cannot know which record is first, so this counts records
-		// and the field is documented as such.
-		st.Processes[i].Flows++
+		st.Processes[i].Records++
 		return
 	}
 
@@ -536,7 +539,7 @@ func addEdgeProcess(st *EdgeStats, p ProcessRef, image string, at time.Time) {
 		Comm:     p.Comm,
 		ExePath:  p.ExePath,
 		Image:    image,
-		Flows:    1,
+		Records:  1,
 		LastSeen: at,
 	})
 }
@@ -553,7 +556,7 @@ func mergeEdgeProcesses(dst *EdgeStats, src []EdgeProcess) {
 			if dst.Processes[i].Comm != sp.Comm {
 				continue
 			}
-			dst.Processes[i].Flows += sp.Flows
+			dst.Processes[i].Records += sp.Records
 			if sp.PID != 0 {
 				dst.Processes[i].PID = sp.PID
 			}

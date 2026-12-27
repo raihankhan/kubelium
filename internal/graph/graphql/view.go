@@ -124,7 +124,7 @@ func toGraphEdgeProcesses(ps []graph.EdgeProcess) []EdgeProcess {
 			Comm:     optString(p.Comm),
 			ExePath:  optString(p.ExePath),
 			Image:    optString(p.Image),
-			Flows:    int(p.Flows),
+			Records:  int(p.Records),
 			LastSeen: p.LastSeen.UTC().Format(time.RFC3339Nano),
 		})
 	}

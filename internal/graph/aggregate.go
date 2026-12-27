@@ -258,7 +258,7 @@ type EdgeProcess struct {
 	Comm     string    `json:"comm,omitempty"`
 	ExePath  string    `json:"exePath,omitempty"`
 	Image    string    `json:"image,omitempty"`
-	Flows    uint64    `json:"flows"`
+	Records  uint64    `json:"records"`
 	LastSeen time.Time `json:"lastSeen"`
 }
 
@@ -643,7 +643,7 @@ func mergeEdgeProcesses(dst *Edge, src []EdgeProcess) {
 			if dst.Processes[i].Comm != sp.Comm {
 				continue
 			}
-			dst.Processes[i].Flows += sp.Flows
+			dst.Processes[i].Records += sp.Records
 			if sp.PID != 0 {
 				dst.Processes[i].PID = sp.PID
 			}
