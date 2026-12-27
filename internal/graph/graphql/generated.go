@@ -121,8 +121,9 @@ type ComplexityRoot struct {
 	}
 
 	Query struct {
-		Series   func(childComplexity int, edgeID string, level Level) int
-		Topology func(childComplexity int, level Level) int
+		Namespaces func(childComplexity int) int
+		Series     func(childComplexity int, edgeID string, level Level) int
+		Topology   func(childComplexity int, level Level) int
 	}
 
 	SeriesPoint struct {
@@ -160,6 +161,7 @@ type ComplexityRoot struct {
 type QueryResolver interface {
 	Topology(ctx context.Context, level Level) (*Topology, error)
 	Series(ctx context.Context, edgeID string, level Level) ([]SeriesPoint, error)
+	Namespaces(ctx context.Context) ([]string, error)
 }
 type SubscriptionResolver interface {
 	TopologyEvents(ctx context.Context, scope string, level Level, after *int) (<-chan *TopologyEvent, error)
@@ -540,6 +542,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.Process.SystemdUnit(childComplexity), true
 
+	case "Query.namespaces":
+		if e.ComplexityRoot.Query.Namespaces == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Query.Namespaces(childComplexity), true
 	case "Query.series":
 		if e.ComplexityRoot.Query.Series == nil {
 			break
@@ -2720,6 +2728,29 @@ func (ec *executionContext) fieldContext_Query_series(ctx context.Context, field
 	return fc, nil
 }
 
+func (ec *executionContext) _Query_namespaces(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Query_namespaces(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return ec.Resolvers.Query().Namespaces(ctx)
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v []string) graphql.Marshaler {
+			return ec.marshalNString2ᚕstringᚄ(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Query_namespaces(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("Query", field, true, true, "String")
+}
+
 func (ec *executionContext) _Query___type(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -4860,6 +4891,12 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 				true, true,
 				func(ctx context.Context) graphql.Marshaler {
 					return ec._Query_series(ctx, field)
+				})
+		case "namespaces":
+			out.ResolveRootConcurrently(innerCtx, ec.OperationContext, i,
+				true, true,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Query_namespaces(ctx, field)
 				})
 		case "__type":
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {

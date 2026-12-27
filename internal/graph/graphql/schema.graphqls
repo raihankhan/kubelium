@@ -395,6 +395,19 @@ type Query {
   topology(level: Level! = NAMESPACE): Topology!
   "Per-bucket history for one edge."
   series(edgeId: ID!, level: Level! = NAMESPACE): [SeriesPoint!]!
+  """
+  Every namespace currently present in the window, sorted.
+
+  This exists because deriving the list from a SCOPED topology cannot work: a
+  view scoped to one namespace contains only that namespace, so a dropdown built
+  from it collapses to a single option and the reader cannot switch anywhere
+  without first returning to the whole cluster.
+
+  It is a separate query rather than a field on Topology because the answer must
+  not depend on the caller's scope, and a field on a scoped view would inherit
+  it. The result is the unscoped set, which is what a selector needs.
+  """
+  namespaces: [String!]!
 }
 
 "A change to the topology."

@@ -221,3 +221,70 @@ func (o *Once) Get(procRoot string) *Addrs {
 	o.once.Do(func() { o.addrs = Read(procRoot) })
 	return o.addrs
 }
+
+// EphemeralRange is the node's kernel-assigned client port range, read from
+// /proc/sys/net/ipv4/ip_local_port_range.
+//
+// WHY THIS IS READ RATHER THAN ASSUMED.
+//
+// The destination port class is part of an edge's identity, and a client port
+// identifies nothing — so ports in the ephemeral range collapse to one class.
+// The collapse threshold was hardcoded at 32768, which is the Linux DEFAULT but
+// not what this node uses: its range is 10000-65000. Every client port between
+// 10000 and 32767 therefore became its own edge.
+//
+// Measured on the reference cluster: `unknown:unattributed -> host:bm-54-39/self`
+// produced 1,153 edges with 1,152 distinct port classes, of which 1,145 were in
+// 10000-32767. Only 32 ports in that range have a listener, so the rest are
+// client sockets. With the node's real range those 1,153 edges collapse to 9.
+//
+// That fragmentation is what the PortClass type exists to prevent, so assuming
+// the default silently defeated it on any node configured differently.
+type EphemeralRange struct {
+	// Low is the first port the kernel may assign to a client socket.
+	Low int
+	// High is the last, inclusive.
+	High int
+}
+
+// DefaultEphemeralRange is the Linux default, used when procfs cannot be read.
+//
+// Returning the default rather than an error keeps a broken mount from
+// disabling classification entirely: the graph degrades to the previous
+// behaviour instead of losing every port distinction.
+var DefaultEphemeralRange = EphemeralRange{Low: 32768, High: 65535}
+
+// Contains reports whether port falls in the client range.
+func (r EphemeralRange) Contains(port int) bool {
+	return port >= r.Low && port <= r.High
+}
+
+// ReadEphemeralRange parses /proc/sys/net/ipv4/ip_local_port_range.
+//
+// The file holds two whitespace-separated integers on one line. Anything else —
+// absent, unreadable, malformed — yields the default, because a wrong threshold
+// fragments or over-collapses edges, and the default is right on most nodes.
+func ReadEphemeralRange(procRoot string) EphemeralRange {
+	lines := readLines(filepath.Join(procRoot, "sys", "net", "ipv4", "ip_local_port_range"))
+	if len(lines) == 0 {
+		return DefaultEphemeralRange
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 {
+		return DefaultEphemeralRange
+	}
+	low, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return DefaultEphemeralRange
+	}
+	high, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return DefaultEphemeralRange
+	}
+	// A nonsensical range would collapse everything or nothing. Treat it as
+	// unreadable rather than trusting it.
+	if low <= 0 || high <= low || high > 65535 {
+		return DefaultEphemeralRange
+	}
+	return EphemeralRange{Low: low, High: high}
+}

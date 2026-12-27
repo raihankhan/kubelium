@@ -82,3 +82,21 @@ export interface SeriesVars {
   edgeId: string;
   level: Level;
 }
+
+/**
+ * Every namespace in the window, unscoped.
+ *
+ * A separate query from the topology because the answer must NOT depend on the
+ * caller's scope: a dropdown built from a scoped view collapses to the one
+ * namespace selected, so the reader cannot switch anywhere without first
+ * returning to the whole cluster.
+ */
+export const NAMESPACES_QUERY = `
+  query Namespaces {
+    namespaces
+  }
+`;
+
+export interface NamespacesQueryData {
+  namespaces: string[];
+}

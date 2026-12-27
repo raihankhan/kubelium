@@ -335,3 +335,76 @@ func TestLANPeerStillUpgradesToService(t *testing.T) {
 			got.Kind, NodeService)
 	}
 }
+
+// TestEphemeralRangeCollapsesClientPorts is the regression for the 1,153-edge
+// fragmentation: with the node's real range (10000), client ports between 10000
+// and 32767 collapse to one class instead of one edge each.
+func TestEphemeralRangeCollapsesClientPorts(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("node-1", 10000)
+
+	// A port the hardcoded 32768 default would have kept as a number.
+	if got := ClassifyPortInRange(1159, self.EphemeralFrom("node-1")); got != PortClass("1159") {
+		t.Errorf("1159 = %q, want a named port: it is below this node's range start", got)
+	}
+	for _, port := range []int{10000, 21462, 32614} {
+		if got := ClassifyPortInRange(port, self.EphemeralFrom("node-1")); got != PortEphemeral {
+			t.Errorf("%d = %q, want %q: this node allocates client ports from 10000",
+				port, got, PortEphemeral)
+		}
+	}
+
+	// Without the header the default applies, which is the previous behaviour.
+	if got := ClassifyPortInRange(21462, 0); got != PortClass("21462") {
+		t.Errorf("no range = %q, want a named port under the default threshold", got)
+	}
+}
+
+// TestEphemeralRangeIsPerNode: a node that never sent the header must not
+// inherit another node's range, or its service ports would collapse.
+func TestEphemeralRangeIsPerNode(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("node-1", 10000)
+
+	if got := self.EphemeralFrom("node-2"); got != 0 {
+		t.Errorf("node-2 inherited %d, want 0 (unknown)", got)
+	}
+	if got := self.EphemeralFrom(""); got != 0 {
+		t.Errorf("empty node = %d, want 0", got)
+	}
+	var nilSet *SelfAddrs
+	if got := nilSet.EphemeralFrom("node-1"); got != 0 {
+		t.Errorf("nil set = %d, want 0", got)
+	}
+}
+
+func TestEphemeralRangeRejectsNonsense(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("node-1", 0)
+	self.SetEphemeralFrom("node-1", -5)
+	self.SetEphemeralFrom("", 10000)
+
+	if got := self.EphemeralFrom("node-1"); got != 0 {
+		t.Errorf("recorded a nonsensical range %d", got)
+	}
+}
+
+// TestDecodeAppliesNodeEphemeralRange proves the range reaches Decode rather
+// than only being stored: the same port classifies differently per node.
+func TestDecodeAppliesNodeEphemeralRange(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("wide", 10000)
+
+	obs, _, _, ok, err := DecodeWithSelf(
+		flowRecord(func(r map[string]any) {
+			r["nodeName"] = "wide"
+			r["destination"] = "203.0.113.5:21462"
+		}), nil, self)
+	if err != nil || !ok {
+		t.Fatalf("decode ok=%v err=%v", ok, err)
+	}
+	if obs.Key.DstPort != PortEphemeral {
+		t.Errorf("dst port = %q, want %q for a node whose range starts at 10000",
+			obs.Key.DstPort, PortEphemeral)
+	}
+}
