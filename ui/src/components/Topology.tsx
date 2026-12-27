@@ -73,8 +73,16 @@ export function TopologyShell() {
     };
   }, []);
 
-  const { topology, error, connection, ready, series, seriesLoading, selectEdge } =
-    useTopology(graphqlUrl, scope, level);
+  const {
+    topology,
+    error,
+    connection,
+    ready,
+    series,
+    seriesLoading,
+    selectEdge,
+    namespaces,
+  } = useTopology(graphqlUrl, scope, level);
 
   const onSelectEdge = useCallback(
     (edgeId: string | null) => {
@@ -121,7 +129,26 @@ export function TopologyShell() {
     setSelectedFinding(null);
   }, [scope, level, onSelectEdge]);
 
-  const namespaces = useMemo(() => collectNamespaces(topology), [topology]);
+  // The namespace list comes from the unscoped `namespaces` query, NOT from the
+  // topology in view.
+  //
+  // Deriving it from the topology made the dropdown collapse to a single entry
+  // the moment a namespace was selected: a scoped view contains only the
+  // selected namespace, so `collectNamespaces(topology)` returned exactly one
+  // option and the reader had to return to "Whole cluster" before they could
+  // pick a different one. Measured live: scope=vault offered only ['vault'],
+  // scope=kubelium offered ['kube-system','kubelium'].
+  //
+  // The scoped view's own namespaces are unioned in as a fallback, so a failed
+  // namespace query degrades to the old behaviour rather than an empty selector.
+  const scopeNamespaces = useMemo(() => collectNamespaces(topology), [topology]);
+  const namespaceOptions = useMemo(() => {
+    const set = new Set<string>(namespaces);
+    for (const ns of scopeNamespaces) {
+      set.add(ns);
+    }
+    return [...set].sort();
+  }, [namespaces, scopeNamespaces]);
 
   // Positions persist across ticks so a node that still exists does not move.
   const positionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
@@ -362,7 +389,7 @@ export function TopologyShell() {
             onChange={(e) => setScope(e.target.value)}
           >
             <option value={SCOPE_CLUSTER}>Whole cluster</option>
-            {namespaces.map((ns) => (
+            {namespaceOptions.map((ns) => (
               <option key={ns} value={ns}>
                 {ns}
               </option>

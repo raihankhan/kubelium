@@ -6,8 +6,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createClient, type Client } from "graphql-ws";
 
 import {
+  NAMESPACES_QUERY,
   SERIES_QUERY,
   TOPOLOGY_EVENTS,
+  type NamespacesQueryData,
   type SeriesQueryData,
   type SeriesVars,
   type TopologyEventsData,
@@ -42,6 +44,14 @@ export interface UseTopologyResult {
   series: SeriesPoint[];
   seriesLoading: boolean;
   selectEdge: (edgeId: string | null) => void;
+  /**
+   * Every namespace in the window, from the unscoped `namespaces` query.
+   *
+   * Not derived from `topology`: a scoped view contains only the selected
+   * namespace, so deriving the selector's options from it would collapse the
+   * dropdown to one entry.
+   */
+  namespaces: string[];
 }
 
 /**
@@ -71,6 +81,7 @@ export function useTopology(
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [seriesLoading, setSeriesLoading] = useState(false);
+  const [namespaces, setNamespaces] = useState<string[]>([]);
 
   // The pending view is held in a ref and flushed on an interval, so a burst of
   // frames costs one render rather than one per frame.
@@ -300,5 +311,47 @@ export function useTopology(
     setSelectedEdge(edgeId);
   }, []);
 
-  return { topology, error, connection, ready, series, seriesLoading, selectEdge };
+  // The namespace list is fetched once per connection, not per scope change:
+  // it is deliberately scope-independent, so re-fetching it when the scope
+  // changes would be work whose result cannot differ.
+  useEffect(() => {
+    if (graphqlUrl === null) {
+      return;
+    }
+    let cancelled = false;
+
+    const fetchNamespaces = async () => {
+      try {
+        const res = await fetch(graphqlUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ query: NAMESPACES_QUERY }),
+        });
+        if (!res.ok) {
+          return;
+        }
+        const body = (await res.json()) as { data?: NamespacesQueryData };
+        if (!cancelled && body.data?.namespaces) {
+          setNamespaces(body.data.namespaces);
+        }
+      } catch {
+        // A failed namespace fetch must not blank the graph. The dropdown falls
+        // back to whatever the current view contains, which is the previous
+        // behaviour rather than an empty selector.
+      }
+    };
+
+    void fetchNamespaces();
+    // Refresh on a slow cadence: namespaces appear and disappear as workloads
+    // are deployed, and the list is cheap. 30s is slower than the 5s topology
+    // tick because a namespace list changes far less often than edges do.
+    const timer = setInterval(() => void fetchNamespaces(), 30_000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [graphqlUrl]);
+
+  return { topology, error, connection, ready, series, seriesLoading, selectEdge, namespaces };
 }

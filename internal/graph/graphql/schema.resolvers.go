@@ -7,6 +7,7 @@ package graphql
 
 import (
 	"context"
+	"sort"
 	"time"
 )
 
@@ -34,6 +35,38 @@ func (r *queryResolver) Series(ctx context.Context, edgeID string, level Level) 
 			NewFlows:    int(p.NewFlows),
 		})
 	}
+	return out, nil
+}
+
+// Namespaces is the resolver for the namespaces field.
+//
+// Deliberately unscoped: the whole point is that a reader looking at one
+// namespace can still see the others in the selector. See the schema comment.
+func (r *queryResolver) Namespaces(ctx context.Context) ([]string, error) {
+	in, err := r.Source.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Namespaces live on the edge endpoints, not in a node list: the input is
+	// edge-shaped because trace-ingest aggregates into edges and the node set is
+	// derived from them. Both endpoints are scanned so a namespace that only
+	// ever appears as a destination is still offered.
+	seen := make(map[string]struct{}, 32)
+	for _, e := range in.Edges {
+		if e.SrcNode.Namespace != "" {
+			seen[e.SrcNode.Namespace] = struct{}{}
+		}
+		if e.DstNode.Namespace != "" {
+			seen[e.DstNode.Namespace] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	for ns := range seen {
+		out = append(out, ns)
+	}
+	sort.Strings(out)
 	return out, nil
 }
 
