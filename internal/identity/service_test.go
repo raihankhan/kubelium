@@ -37,6 +37,46 @@ func newTestService(t *testing.T, pods []kubernetes.PodUpdate, svcs []kubernetes
 	return svc
 }
 
+// newTestServiceSubscribed builds a service and subscribes BEFORE Start.
+//
+// Subscribe has no replay -- a subscriber gets changes published after it
+// joins, not the cache's current contents. So a test that calls Start first and
+// Subscribe second is racing the informer goroutine that drains the fake's
+// channel: if the drain wins, the change is published with no subscriber and the
+// test waits for something that will never arrive.
+//
+// That is not hypothetical. TestChangeStreamCarriesServiceClusterIP failed
+// intermittently in CI and passed on rerun, which is the signature of exactly
+// this race -- and it blocked two unrelated PRs before being fixed here.
+//
+// Subscribing first makes the test deterministic: the channel exists before any
+// update can be drained, so every change has somewhere to go.
+func newTestServiceSubscribed(
+	t *testing.T,
+	pods []kubernetes.PodUpdate,
+	svcs []kubernetes.ServiceUpdate,
+) (*Service, <-chan Change, func()) {
+	t.Helper()
+
+	client := &kubernetes.FakeClient{
+		Synced:         true,
+		PodUpdates:     pods,
+		ServiceUpdates: svcs,
+	}
+
+	svc := New(client, Options{Logger: zerolog.Nop()})
+
+	// Subscribe BEFORE Start, so no update can be drained with no listener.
+	ch, cancel, err := svc.Subscribe()
+	require.NoError(t, err)
+	t.Cleanup(cancel)
+
+	require.NoError(t, svc.Start(context.Background()))
+	t.Cleanup(func() { _ = svc.Close() })
+
+	return svc, ch, cancel
+}
+
 func pod(uid, name, ns, ip string) kubernetes.PodUpdate {
 	return kubernetes.PodUpdate{Pod: kubernetes.PodInfo{
 		UID: uid, Name: name, Namespace: ns, PodIP: ip, NodeName: "node-1",
@@ -374,13 +414,11 @@ func TestChangesStreamStartsWithAFullSnapshot(t *testing.T) {
 // Service existed and never learn its ClusterIP -- the one field that makes the
 // stream useful for resolving a destination address.
 func TestChangeStreamCarriesServiceClusterIP(t *testing.T) {
-	svc := newTestService(t, nil, []kubernetes.ServiceUpdate{
+	// Subscribed before Start: see newTestServiceSubscribed for why this test
+	// is deterministic only in that order.
+	svc, ch, _ := newTestServiceSubscribed(t, nil, []kubernetes.ServiceUpdate{
 		{Service: &kubernetes.ServiceInfo{Name: "db", Namespace: "prod", ClusterIP: "10.96.0.10"}},
 	})
-
-	ch, cancel, err := svc.Subscribe()
-	require.NoError(t, err)
-	defer cancel()
 
 	require.Eventually(t, func() bool {
 		_, serr := svc.ServiceForIP("10.96.0.10")
