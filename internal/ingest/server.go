@@ -163,7 +163,7 @@ func (r *Receiver) handleIngest(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		obs, src, dst, ok, err := DecodeWithSelf(line, r.resolver, r.selfAddrs)
+		obs, src, dst, ok, err := DecodeWithSelf(line, r.resolver, r.selfAddrs, node)
 		if err != nil {
 			malformed++
 			continue

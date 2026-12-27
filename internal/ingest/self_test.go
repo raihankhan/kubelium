@@ -35,10 +35,9 @@ func TestCNIGatewayBecomesSelfNotLANPeer(t *testing.T) {
 
 	_, _, dst, ok, err := DecodeWithSelf(
 		flowRecord(func(r map[string]any) {
-			r["nodeName"] = "bm-54-39"
 			r["destination"] = "10.42.0.1:443"
 		}),
-		nil, self)
+		nil, self, "bm-54-39")
 	if err != nil || !ok {
 		t.Fatalf("decode: ok=%v err=%v", ok, err)
 	}
@@ -64,10 +63,9 @@ func TestAddressIsSelfOnlyForItsOwnNode(t *testing.T) {
 
 	_, _, dst, ok, err := DecodeWithSelf(
 		flowRecord(func(r map[string]any) {
-			r["nodeName"] = "node-b"
 			r["destination"] = "10.42.0.1:443"
 		}),
-		nil, self)
+		nil, self, "node-b")
 	if err != nil || !ok {
 		t.Fatalf("decode: ok=%v err=%v", ok, err)
 	}
@@ -86,10 +84,9 @@ func TestAddressIsSelfOnlyForItsOwnNode(t *testing.T) {
 func TestNilSelfPreservesPreviousBehaviour(t *testing.T) {
 	_, _, dst, ok, err := DecodeWithSelf(
 		flowRecord(func(r map[string]any) {
-			r["nodeName"] = "bm-54-39"
 			r["destination"] = "10.42.0.1:443"
 		}),
-		nil, nil)
+		nil, nil, "bm-54-39")
 	if err != nil || !ok {
 		t.Fatalf("decode: ok=%v err=%v", ok, err)
 	}
@@ -106,7 +103,7 @@ func TestDecodeMatchesDecodeWithSelfNil(t *testing.T) {
 	})
 
 	_, _, a, okA, errA := Decode(line, nil)
-	_, _, b, okB, errB := DecodeWithSelf(line, nil, nil)
+	_, _, b, okB, errB := DecodeWithSelf(line, nil, nil, "")
 	if errA != nil || errB != nil || okA != okB {
 		t.Fatalf("Decode and DecodeWithSelf(nil) diverged on ok/err: %v/%v vs %v/%v",
 			okA, errA, okB, errB)
@@ -133,10 +130,9 @@ func TestSelfDoesNotShadowIMDSOrExternal(t *testing.T) {
 	} {
 		_, _, dst, ok, err := DecodeWithSelf(
 			flowRecord(func(r map[string]any) {
-				r["nodeName"] = "n1"
 				r["destination"] = tc.dest
 			}),
-			nil, self)
+			nil, self, "n1")
 		if err != nil || !ok {
 			t.Fatalf("%s: decode ok=%v err=%v", tc.dest, ok, err)
 		}
@@ -397,14 +393,60 @@ func TestDecodeAppliesNodeEphemeralRange(t *testing.T) {
 
 	obs, _, _, ok, err := DecodeWithSelf(
 		flowRecord(func(r map[string]any) {
-			r["nodeName"] = "wide"
 			r["destination"] = "203.0.113.5:21462"
-		}), nil, self)
+		}), nil, self, "wide")
 	if err != nil || !ok {
 		t.Fatalf("decode ok=%v err=%v", ok, err)
 	}
 	if obs.Key.DstPort != PortEphemeral {
 		t.Errorf("dst port = %q, want %q for a node whose range starts at 10000",
+			obs.Key.DstPort, PortEphemeral)
+	}
+}
+
+// TestNodeNameComesFromHeaderNotRecord is the regression for the bug that made
+// the ephemeral-range fix look broken while its unit test passed.
+//
+// The sensor's flow record carries NO nodeName -- it travels as the batch
+// header, because the name is a property of the batch rather than of a flow.
+// DecodeWithSelf read only the record's field, so it looked up a per-node value
+// under an empty key and missed every time. The original test passed because its
+// fixture set nodeName on the record, which the live sensor never does.
+func TestNodeNameComesFromHeaderNotRecord(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("bm-54-39", 10000)
+
+	// A record with no nodeName at all, exactly as the sensor emits it.
+	obs, _, _, ok, err := DecodeWithSelf(
+		flowRecord(func(r map[string]any) {
+			delete(r, "nodeName")
+			r["destination"] = "203.0.113.5:21462"
+		}), nil, self, "bm-54-39")
+	if err != nil || !ok {
+		t.Fatalf("decode ok=%v err=%v", ok, err)
+	}
+	if obs.Key.DstPort != PortEphemeral {
+		t.Errorf("dst port = %q, want %q: the header node name must be used "+
+			"when the record carries none", obs.Key.DstPort, PortEphemeral)
+	}
+}
+
+// TestRecordNodeNameIsFallback: a caller with no header (the Decode entry
+// point) still gets the record's value.
+func TestRecordNodeNameIsFallback(t *testing.T) {
+	self := NewSelfAddrs()
+	self.SetEphemeralFrom("from-record", 10000)
+
+	obs, _, _, ok, err := DecodeWithSelf(
+		flowRecord(func(r map[string]any) {
+			r["nodeName"] = "from-record"
+			r["destination"] = "203.0.113.5:21462"
+		}), nil, self, "")
+	if err != nil || !ok {
+		t.Fatalf("decode ok=%v err=%v", ok, err)
+	}
+	if obs.Key.DstPort != PortEphemeral {
+		t.Errorf("dst port = %q, want %q from the record fallback",
 			obs.Key.DstPort, PortEphemeral)
 	}
 }
