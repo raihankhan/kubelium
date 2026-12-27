@@ -196,3 +196,60 @@ func TestOnceReadsOnlyOnce(t *testing.T) {
 		t.Error("Once must return the same instance")
 	}
 }
+
+// TestEphemeralRangeIsReadFromProcfs is the regression for the fragmentation:
+// this node's range is 10000-65000, so a hardcoded 32768 kept every client port
+// between 10000 and 32767 as its own edge.
+func TestEphemeralRangeIsReadFromProcfs(t *testing.T) {
+	dir := t.TempDir()
+	netDir := filepath.Join(dir, "sys", "net", "ipv4")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// The real file format: two whitespace-separated integers on one line.
+	if err := os.WriteFile(filepath.Join(netDir, "ip_local_port_range"), []byte("10000\t65000\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	got := ReadEphemeralRange(dir)
+	if got.Low != 10000 || got.High != 65000 {
+		t.Fatalf("got %d-%d, want 10000-65000", got.Low, got.High)
+	}
+	// 1159 is BELOW this node's range start, so it stays a named port. That is
+	// the behaviour that separates a real service port from a client socket.
+	if got.Contains(1159) {
+		t.Error("1159 is below the node's range start and must not be a client port")
+	}
+	if !got.Contains(10000) || !got.Contains(32614) || !got.Contains(65000) {
+		t.Error("ports inside the node's real range must be recognised as client ports")
+	}
+	if got.Contains(9999) || got.Contains(65001) {
+		t.Error("ports outside the range must not be")
+	}
+}
+
+func TestEphemeralRangeFallsBackToDefault(t *testing.T) {
+	for name, write := range map[string]func(string) error{
+		"absent":    func(string) error { return nil },
+		"one field": func(p string) error { return os.WriteFile(p, []byte("10000\n"), 0o644) },
+		"not a num": func(p string) error { return os.WriteFile(p, []byte("x y\n"), 0o644) },
+		"inverted":  func(p string) error { return os.WriteFile(p, []byte("65000 10000\n"), 0o644) },
+		"zero low":  func(p string) error { return os.WriteFile(p, []byte("0 65000\n"), 0o644) },
+		"too high":  func(p string) error { return os.WriteFile(p, []byte("10000 70000\n"), 0o644) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			netDir := filepath.Join(dir, "sys", "net", "ipv4")
+			if err := os.MkdirAll(netDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := write(filepath.Join(netDir, "ip_local_port_range")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			got := ReadEphemeralRange(dir)
+			if got != DefaultEphemeralRange {
+				t.Errorf("got %+v, want the default %+v", got, DefaultEphemeralRange)
+			}
+		})
+	}
+}

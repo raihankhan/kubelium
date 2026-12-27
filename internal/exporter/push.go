@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,16 @@ type PushConfig struct {
 	// node, not of a flow, and repeating it on every record would add bytes to
 	// a stream that ships at roughly 5,900 records a second.
 	SelfAddrs []string
+
+	// EphemeralFrom is the low end of the node's
+	// `net.ipv4.ip_local_port_range`, sent as a header so the receiver collapses
+	// client ports using the node's real range rather than a hardcoded default.
+	//
+	// It is per-node for the same reason SelfAddrs is: the range is a kernel
+	// setting, not a constant. The reference cluster uses 10000, which made the
+	// 32768 default keep every client port between 10000 and 32767 as its own
+	// edge — 1,145 edges on a single relationship.
+	EphemeralFrom int
 }
 
 // Push ships records to an HTTP endpoint as NDJSON.
@@ -304,6 +315,9 @@ func (p *Push) deliver(body []byte, records int) error {
 	}
 	if len(p.cfg.SelfAddrs) > 0 {
 		req.Header.Set("X-Kubelium-Self-Addrs", strings.Join(p.cfg.SelfAddrs, ","))
+	}
+	if p.cfg.EphemeralFrom > 0 {
+		req.Header.Set("X-Kubelium-Ephemeral-From", strconv.Itoa(p.cfg.EphemeralFrom))
 	}
 	req.ContentLength = int64(len(body))
 

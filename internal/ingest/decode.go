@@ -381,7 +381,10 @@ func DecodeWithSelf(
 			SrcNode:  src.Key,
 			DstNode:  dst.Key,
 			Protocol: r.Protocol,
-			DstPort:  ClassifyPort(portOf(r.Destination)),
+			// The node's real client-port range, so client ports collapse
+			// against its configuration rather than a default it may not use.
+			// 0 means unknown and falls back inside ClassifyPortInRange.
+			DstPort: ClassifyPortInRange(portOf(r.Destination), self.EphemeralFrom(r.NodeName)),
 		},
 		FlowID:    r.EventID,
 		At:        at,

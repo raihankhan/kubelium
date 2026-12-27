@@ -67,23 +67,26 @@ const (
 	PortNone       PortClass = "none"       // unknown
 )
 
-// ephemeralFrom is where a destination port stops naming a service and starts
-// being a client port.
+// defaultEphemeralFrom is where a destination port stops naming a service and
+// starts being a client port, when the node's real range is unknown.
 //
 // The RFC 6335 boundary is 49152, but that is not where operating systems
-// actually allocate from: Linux's `net.ipv4.ip_local_port_range` defaults to
+// actually allocate from: Linux's `net.ipv4.ip_local_port_range` DEFAULTS to
 // 32768-60999, and this sensor runs on Linux. Classifying by the RFC boundary
 // therefore kept real client ports as numbers — measured on a live cluster as
 // 32794, 32810, 39968, 40436, 41626, 43824, 44004, 47348, 47352 and 47882, each
 // of which fragmented one relationship into its own edge for no information.
 //
-// The cost of using the OS boundary is that a service genuinely listening on
-// 32768-49151 is misread as a client port. That is a rare and unusual
+// The cost of using the OS boundary is that a service genuinely listening in the
+// client range is misread as a client port. That is a rare and unusual
 // configuration, and collapsing it is the cheaper error: a handful of merged
 // edges, against the alternative of every client connection in the cluster
-// becoming its own edge. The two boundaries are close enough that the trade is
-// not close.
-const ephemeralFrom = 32768
+// becoming its own edge.
+//
+// This is a DEFAULT, not the truth. A node may be configured with a different
+// range, and assuming the default then fragments edges just as badly in the
+// other direction — see ClassifyPortInRange.
+const defaultEphemeralFrom = 32768
 
 // ClassifyPort names the service a destination port reaches.
 //
@@ -102,6 +105,24 @@ const ephemeralFrom = 32768
 // one relationship into thousands of edges for no information — which is the
 // problem the type was introduced to solve.
 func ClassifyPort(port int) PortClass {
+	return ClassifyPortInRange(port, defaultEphemeralFrom)
+}
+
+// ClassifyPortInRange is ClassifyPort with the node's real ephemeral range.
+//
+// The threshold is a parameter because it is a property of the NODE, not a
+// constant: `net.ipv4.ip_local_port_range` is configurable and differs between
+// machines. The reference cluster uses 10000-65000, so the 32768 default kept
+// every client port between 10000 and 32767 as its own edge — measured as 1,145
+// edges on one relationship, which collapsed to 9 with the real range.
+//
+// A non-positive threshold means "unknown" and falls back to the default, so a
+// missing header degrades to the previous behaviour rather than collapsing
+// every port.
+func ClassifyPortInRange(port, ephemeralFrom int) PortClass {
+	if ephemeralFrom <= 0 {
+		ephemeralFrom = defaultEphemeralFrom
+	}
 	switch {
 	case port <= 0:
 		return PortNone
