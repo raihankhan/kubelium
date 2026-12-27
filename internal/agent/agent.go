@@ -247,9 +247,6 @@ func New(opts Options) (*Agent, error) {
 			TLS:            tlsCfg,
 			NodeName:       opts.Config.Agent.NodeName,
 			SelfAddrs:      selfAddrList,
-			// The node's real client-port range, so the receiver does not
-			// collapse ports against a default this node does not use.
-			EphemeralFrom: hostnet.ReadEphemeralRange(opts.Config.Paths.ProcFS).Low,
 		}, log)
 		if perr != nil {
 			return nil, fmt.Errorf("push exporter: %w", perr)

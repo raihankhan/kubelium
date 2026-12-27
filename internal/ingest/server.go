@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -140,14 +139,6 @@ func (r *Receiver) handleIngest(w http.ResponseWriter, req *http.Request) {
 	// on every batch.
 	if hdr := req.Header.Get("X-Kubelium-Self-Addrs"); hdr != "" && node != "unknown" {
 		r.selfAddrs.Set(node, ParseSelfAddrs(hdr))
-	}
-	// The node's client-port range, so client ports collapse against this node's
-	// real configuration rather than a default it may not use. An absent header
-	// leaves the default in place.
-	if hdr := req.Header.Get("X-Kubelium-Ephemeral-From"); hdr != "" && node != "unknown" {
-		if from, err := strconv.Atoi(hdr); err == nil && from > 0 {
-			r.selfAddrs.SetEphemeralFrom(node, from)
-		}
 	}
 
 	sc := bufio.NewScanner(body)
