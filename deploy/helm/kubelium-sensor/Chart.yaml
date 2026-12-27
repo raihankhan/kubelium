@@ -11,8 +11,8 @@ description: |
   The sensor is observation-only: it never drops packets, modifies sockets,
   redirects traffic, or enforces policy.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 kubeVersion: ">=1.31.0-0"
 home: https://github.com/raihankhan/kubelium
 sources:
