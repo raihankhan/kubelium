@@ -265,7 +265,18 @@ func (r EphemeralRange) Contains(port int) bool {
 // absent, unreadable, malformed — yields the default, because a wrong threshold
 // fragments or over-collapses edges, and the default is right on most nodes.
 func ReadEphemeralRange(procRoot string) EphemeralRange {
-	lines := readLines(filepath.Join(procRoot, "sys", "net", "ipv4", "ip_local_port_range"))
+	// PID 1, not the bare /host/proc/sys path.
+	//
+	// /proc/sys/net is PER NETWORK NAMESPACE, and the sensor runs with hostPID
+	// but NOT hostNetwork. So /host/proc/sys/net/... resolves in the SENSOR's
+	// netns and returns the pod's value (32768-60999) while the host uses
+	// 10000-65000. The read succeeded and returned the wrong answer -- which is
+	// why the deployed fix silently did nothing while every unit test passed.
+	//
+	// Going through PID 1 reads the host's netns, which is the value that
+	// actually governs the host's sockets. This is the same reason Read uses
+	// /proc/1/net/fib_trie rather than /proc/net/fib_trie.
+	lines := readLines(filepath.Join(procRoot, "1", "sys", "net", "ipv4", "ip_local_port_range"))
 	if len(lines) == 0 {
 		return DefaultEphemeralRange
 	}
