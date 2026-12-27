@@ -70,6 +70,10 @@ type TopologyInputEdge struct {
 	UnknownDirection uint64
 
 	LastSeen time.Time
+
+	// Processes are the executables seen on this edge. See graph.Edge.Processes
+	// for why this belongs on the edge rather than only on the source node.
+	Processes []graph.EdgeProcess
 }
 
 // TopologyNode is one endpoint.

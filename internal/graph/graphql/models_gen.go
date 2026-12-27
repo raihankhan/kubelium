@@ -68,6 +68,47 @@ type Edge struct {
 	// missing one.
 	UnknownDirection int    `json:"unknownDirection"`
 	LastSeen         string `json:"lastSeen"`
+	// The executables seen opening flows on this edge, with the container image each
+	// ran in where the sensor could attribute one.
+	//
+	// This is the field that distinguishes an attacker from the legitimate client.
+	// A node-level process list cannot: a pod running a sidecar, an init container
+	// and a shell shows all three on the NODE, so an edge to an external address
+	// would say only that the pod talked to it. Naming the binary on the edge that
+	// carries it is the difference between "this pod talks to 203.0.113.5" and
+	// "curl in the debug sidecar talks to 203.0.113.5".
+	//
+	// Bounded and deduplicated by executable rather than by pid -- pids churn, so a
+	// per-pid list fills with copies of one binary. Empty means the sensor resolved
+	// no process, which is a real state rather than a gap: a listening socket that
+	// never accepted carries no pid.
+	Processes []EdgeProcess `json:"processes"`
+}
+
+// One executable seen on an edge.
+//
+// A separate type from Process because it carries two things a node-level process
+// cannot: the image, and a flow count. The count is what makes the list
+// actionable -- an executable that opened one flow and one that opened four
+// thousand are both "present", and the difference is the whole question.
+type EdgeProcess struct {
+	// Process ID of the most recent sighting. 0 when unresolvable.
+	Pid int `json:"pid"`
+	// The kernel's 15-character task name.
+	Comm *string `json:"comm,omitempty"`
+	// Resolved executable path.
+	ExePath *string `json:"exePath,omitempty"`
+	// Container image the process ran in.
+	//
+	// A HINT, not a claim: the sensor resolves a container ID, not a
+	// process-to-container mapping, so on a multi-container pod this is the pod's
+	// first image rather than the one this process ran in. The container list in the
+	// node drawer is authoritative.
+	Image *string `json:"image,omitempty"`
+	// Distinct flows this executable opened on the edge.
+	Flows int `json:"flows"`
+	// When this executable was last observed on the edge.
+	LastSeen string `json:"lastSeen"`
 }
 
 // One overlay hit.

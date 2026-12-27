@@ -51,6 +51,7 @@ func (a *sourceAdapter) Fetch(ctx context.Context) (graphql.TopologyInput, error
 			Outbound:         e.Outbound,
 			UnknownDirection: e.UnknownDirection,
 			LastSeen:         e.LastSeen,
+			Processes:        e.Processes,
 		})
 	}
 

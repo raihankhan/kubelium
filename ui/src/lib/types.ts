@@ -166,6 +166,28 @@ export interface Geo {
   region: string | null;
 }
 
+/**
+ * One executable seen opening flows on an edge.
+ *
+ * Separate from Process because it carries the image and a flow count, neither
+ * of which a node-level process has.
+ */
+export interface EdgeProcess {
+  pid: number;
+  comm: string | null;
+  exePath: string | null;
+  /**
+   * Container image the process ran in.
+   *
+   * A hint, not a claim: the sensor resolves a container ID, not a
+   * process-to-container mapping, so on a multi-container pod this is the pod's
+   * first image. The container list in the node drawer is authoritative.
+   */
+  image: string | null;
+  flows: number;
+  lastSeen: string;
+}
+
 export interface TopologyEdge {
   id: string;
   src: string;
@@ -201,6 +223,15 @@ export interface TopologyEdge {
    */
   unknownDirection: number;
   lastSeen: string;
+  /**
+   * The executables seen opening flows on this edge.
+   *
+   * This is what distinguishes an attacker from the legitimate client. A
+   * node-level process list cannot: a pod running a sidecar, an init container
+   * and a shell shows all three on the NODE, so an edge to an external address
+   * would say only that the pod talked to it.
+   */
+  processes: EdgeProcess[];
 }
 
 export interface Topology {

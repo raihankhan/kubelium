@@ -16,7 +16,7 @@ export function Legend() {
     { label: "Workload", color: "var(--kind-workload)" },
     { label: "Pod", color: "var(--kind-pod)" },
     { label: "Service", color: "var(--kind-service)" },
-    { label: "Cluster node", color: "var(--kind-host)" },
+    { label: "Host process", color: "var(--kind-host)" },
     { label: "External", color: "var(--kind-external)" },
     { label: "LAN peer", color: "var(--kind-lan-peer)" },
     { label: "Cloud metadata", color: "var(--kind-imds)" },

@@ -253,6 +253,21 @@ func nodeKey(kind NodeKind, id string) string {
 	return string(kind) + ":" + id
 }
 
+// firstImage returns the container image on a resolved node, or "".
+//
+// A node can carry several containers, and which one a given process ran in is
+// not something the record says -- the sensor resolves a container ID, not a
+// process-to-container mapping. Taking the first image is therefore a hint
+// rather than a claim, and the EdgeProcess.Image doc comment says so. An
+// operator who needs certainty should read the container list in the node
+// drawer, which is authoritative.
+func firstImage(n NodeRef) string {
+	if len(n.Containers) == 0 {
+		return ""
+	}
+	return n.Containers[0].Image
+}
+
 // Decode converts a sensor record into an Observation.
 //
 // It returns ok=false for records that carry no topology: process lifecycle
@@ -308,8 +323,15 @@ func DecodeWithSelf(
 	// The process belongs on the SOURCE: it is the executable that opened the
 	// socket, which is by definition the local side. Attaching it to the
 	// destination would claim the remote peer runs our binary.
+	//
+	// It also rides on the Observation, so the EDGE can name it. A node-level
+	// list cannot answer "which binary talked to that external address": a pod
+	// running a sidecar, an init container and a shell shows all three on the
+	// node, so the edge would say only that the pod did.
+	var proc ProcessRef
 	if p := processRef(r); p != nil {
 		src.Processes = []ProcessRef{*p}
+		proc = *p
 	}
 
 	obs := Observation{
@@ -324,6 +346,12 @@ func DecodeWithSelf(
 		State:     r.State,
 		Truncated: r.Truncated,
 		Direction: normaliseDirection(r.Direction),
+		Process:   proc,
+		// The image comes from the resolved source node, not the raw record: the
+		// identity mirror is what turns a container ID into an image reference,
+		// and reading the record directly would miss every pod resolved through
+		// the mirror.
+		Image: firstImage(src),
 	}
 
 	return obs, src, dst, true, nil

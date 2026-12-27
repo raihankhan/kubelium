@@ -234,6 +234,32 @@ type Edge struct {
 	UnknownDirection uint64 `json:"unknownDirection"`
 
 	LastSeen time.Time `json:"lastSeen"`
+
+	// Processes are the executables seen opening flows on this edge, with the
+	// container image each ran in where the sensor could attribute one.
+	//
+	// This is what distinguishes an attacker from the legitimate client. A
+	// node-level process list cannot: a pod running a sidecar, an init container
+	// and a shell shows all three on the NODE, so an edge to an external address
+	// would say only that the pod talked to it. Naming the binary on the edge
+	// that carries it is the difference between "this pod talks to 203.0.113.5"
+	// and "curl in the debug sidecar talks to 203.0.113.5".
+	Processes []EdgeProcess `json:"processes,omitempty"`
+}
+
+// EdgeProcess is one executable seen on an edge.
+//
+// A separate type from Process because it carries two fields a node-level
+// process cannot: the image, and a flow count. The flow count is what makes the
+// list actionable -- an executable that opened one flow and one that opened four
+// thousand are both "present", and the difference is the whole question.
+type EdgeProcess struct {
+	PID      uint32    `json:"pid,omitempty"`
+	Comm     string    `json:"comm,omitempty"`
+	ExePath  string    `json:"exePath,omitempty"`
+	Image    string    `json:"image,omitempty"`
+	Flows    uint64    `json:"flows"`
+	LastSeen time.Time `json:"lastSeen"`
 }
 
 // Topology is one rendered view.
@@ -291,6 +317,9 @@ type InputEdge struct {
 	UnknownDirection uint64
 
 	LastSeen time.Time
+
+	// Processes are the executables trace-ingest saw on this edge.
+	Processes []EdgeProcess
 }
 
 // Input is everything a view is built from.
@@ -438,6 +467,10 @@ func Build(in Input, level Level) Topology {
 		if e.LastSeen.After(a.edge.LastSeen) {
 			a.edge.LastSeen = e.LastSeen
 		}
+		// Union across grouped edges, or a namespace-level view would show one
+		// entry per pod rather than one per executable. Identity is Comm, not
+		// pid, for the same reason the ingest store uses Comm: pids churn.
+		mergeEdgeProcesses(&a.edge, e.Processes)
 	}
 
 	nodes := make(map[string]Node, len(grouped)*2)
@@ -593,6 +626,48 @@ func Build(in Input, level Level) Topology {
 
 // NodeKindNamespace is a synthetic kind for rolled-up namespace nodes.
 const KindNamespace NodeKind = "namespace"
+
+// maxEdgeProcesses bounds a rolled-up edge's process list, matching the ingest
+// store's bound so a rollup cannot grow past what the store itself allowed.
+const maxEdgeProcesses = 32
+
+// mergeEdgeProcesses folds one input edge's processes into a grouped edge.
+//
+// Flows ADD: grouped edges are distinct relationships folded together, so the
+// same executable appearing on two of them opened flows on both. Taking a max
+// would under-count whichever was smaller.
+func mergeEdgeProcesses(dst *Edge, src []EdgeProcess) {
+	for _, sp := range src {
+		found := false
+		for i := range dst.Processes {
+			if dst.Processes[i].Comm != sp.Comm {
+				continue
+			}
+			dst.Processes[i].Flows += sp.Flows
+			if sp.PID != 0 {
+				dst.Processes[i].PID = sp.PID
+			}
+			if sp.ExePath != "" {
+				dst.Processes[i].ExePath = sp.ExePath
+			}
+			if sp.Image != "" {
+				dst.Processes[i].Image = sp.Image
+			}
+			if sp.LastSeen.After(dst.Processes[i].LastSeen) {
+				dst.Processes[i].LastSeen = sp.LastSeen
+			}
+			found = true
+			break
+		}
+		if found {
+			continue
+		}
+		if len(dst.Processes) >= maxEdgeProcesses {
+			continue
+		}
+		dst.Processes = append(dst.Processes, sp)
+	}
+}
 
 // maxGroupProcesses bounds a rolled-up node's process list.
 //
