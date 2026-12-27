@@ -26,23 +26,11 @@ type SelfAddrs struct {
 	mu sync.RWMutex
 	// byNode maps a node name to that node's own addresses.
 	byNode map[string]map[netip.Addr]struct{}
-
-	// ephemeralFrom maps a node name to the low end of that node's
-	// `net.ipv4.ip_local_port_range`.
-	//
-	// Per-node for the same reason byNode is: the range is a kernel setting.
-	// The reference cluster uses 10000, so a hardcoded 32768 kept every client
-	// port between 10000 and 32767 as its own edge -- 1,145 edges on one
-	// relationship, collapsing to 9 with the real range.
-	ephemeralFrom map[string]int
 }
 
 // NewSelfAddrs builds an empty set.
 func NewSelfAddrs() *SelfAddrs {
-	return &SelfAddrs{
-		byNode:        make(map[string]map[netip.Addr]struct{}, 8),
-		ephemeralFrom: make(map[string]int, 8),
-	}
+	return &SelfAddrs{byNode: make(map[string]map[netip.Addr]struct{}, 8)}
 }
 
 // Set records the addresses one node owns, replacing any previous set for it.
@@ -93,29 +81,6 @@ func (s *SelfAddrs) Contains(node, host string) bool {
 	}
 	_, found := set[addr.Unmap()]
 	return found
-}
-
-// SetEphemeralFrom records one node's client-port range start.
-func (s *SelfAddrs) SetEphemeralFrom(node string, from int) {
-	if s == nil || node == "" || from <= 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ephemeralFrom[node] = from
-}
-
-// EphemeralFrom returns the node's client-port range start, or 0 when unknown.
-//
-// 0 rather than a default: the caller substitutes one, and a node that never
-// sent the header must not silently inherit another node's range.
-func (s *SelfAddrs) EphemeralFrom(node string) int {
-	if s == nil || node == "" {
-		return 0
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.ephemeralFrom[node]
 }
 
 // Len reports how many nodes have registered addresses. Diagnostics only.
