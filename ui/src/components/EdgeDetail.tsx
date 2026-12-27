@@ -137,8 +137,8 @@ export function EdgeDetail({
         difference between "this pod talks to 203.0.113.5" and "curl in the
         debug sidecar talks to 203.0.113.5".
 
-        Sorted by flow count, because the executable that opened four thousand
-        flows and the one that opened a single connection are both "present" and
+        Sorted by record count, because the executable that opened four thousand
+        connections and the one that opened a single one are both "present" and
         the difference is the whole question.
       */}
       <div className="panel__section">
@@ -152,8 +152,8 @@ export function EdgeDetail({
                     {p.comm ?? "(unresolved)"}
                   </span>
                   <span className="panel__endpoint-meta">
-                    {p.flows.toLocaleString()}{" "}
-                    {p.flows === 1 ? "flow" : "flows"}
+                    {p.records.toLocaleString()}{" "}
+                    {p.records === 1 ? "record" : "records"}
                     {p.exePath ? ` · ${p.exePath}` : ""}
                     {p.image ? ` · ${p.image}` : ""}
                   </span>
@@ -161,13 +161,12 @@ export function EdgeDetail({
               ))}
             </ul>
             <p className="panel__note">
-              Counts are records, not distinct flows: a flow emits several kernel
-              events, so this over-counts by roughly the same factor{" "}
-              <code>connections</code> documents. The image is the pod&apos;s
-              first container rather than the one this process ran in — the sensor
-              resolves a container ID, not a process-to-container mapping — so
-              treat it as a hint and read the container list in the node drawer
-              for certainty.
+              Counts are records, not flows, and the two are not comparable: a
+              flow emits several kernel events, so this over-counts by that
+              factor — but it also counts only records that carried a process,
+              while <code>connections</code> counts every flow. Measured live,
+              one edge showed 119 connections against 8 records. Use it to rank
+              which executable is busiest on this edge, not as a share of it.
             </p>
           </>
         ) : (
@@ -311,13 +310,13 @@ function Sparkline({
 }
 
 /**
- * sortedProcesses orders by flow count, descending.
+ * sortedProcesses orders by record count, descending.
  *
  * A copy rather than an in-place sort: the array comes from the GraphQL
  * response, and mutating it would reorder the caller's data on every render.
  */
 function sortedProcesses(ps: EdgeProcess[]): EdgeProcess[] {
-  return [...ps].sort((a, b) => b.flows - a.flows);
+  return [...ps].sort((a, b) => b.records - a.records);
 }
 
 function formatAge(iso: string): string {

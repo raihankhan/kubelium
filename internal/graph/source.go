@@ -137,7 +137,7 @@ type ingestTopology struct {
 				Comm     string    `json:"comm"`
 				ExePath  string    `json:"exePath"`
 				Image    string    `json:"image"`
-				Flows    uint64    `json:"flows"`
+				Records  uint64    `json:"records"`
 				LastSeen time.Time `json:"lastSeen"`
 			} `json:"processes"`
 		} `json:"stats"`
@@ -168,7 +168,7 @@ func convertEdgeProcesses(in []struct {
 	Comm     string    `json:"comm"`
 	ExePath  string    `json:"exePath"`
 	Image    string    `json:"image"`
-	Flows    uint64    `json:"flows"`
+	Records  uint64    `json:"records"`
 	LastSeen time.Time `json:"lastSeen"`
 }) []EdgeProcess {
 	if len(in) == 0 {
@@ -178,7 +178,7 @@ func convertEdgeProcesses(in []struct {
 	for _, p := range in {
 		out = append(out, EdgeProcess{
 			PID: p.PID, Comm: p.Comm, ExePath: p.ExePath,
-			Image: p.Image, Flows: p.Flows, LastSeen: p.LastSeen,
+			Image: p.Image, Records: p.Records, LastSeen: p.LastSeen,
 		})
 	}
 	return out

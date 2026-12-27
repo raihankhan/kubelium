@@ -463,6 +463,9 @@ func withPodDetail(n *NodeRef, pod *kubernetes.PodInfo) {
 		out := make([]ContainerRef, 0, len(pod.Containers))
 		for _, c := range pod.Containers {
 			out = append(out, ContainerRef{
+				// The ID is what lets an edge process be matched to this
+				// container rather than to the pod's first one.
+				ID:      normalizeContainerID(c.ID),
 				Name:    c.Name,
 				Image:   c.Image,
 				ImageID: c.ImageID,

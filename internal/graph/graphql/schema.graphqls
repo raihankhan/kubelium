@@ -313,8 +313,20 @@ type EdgeProcess {
   node drawer is authoritative.
   """
   image: String
-  "Distinct flows this executable opened on the edge."
-  flows: Int!
+  """
+  Records this executable contributed to the edge.
+
+  NOT a flow count. A flow emits several kernel events, so this over-counts by
+  that factor -- but it can also under-count, because `connections` counts every
+  flow while this counts only records that carried a process. Measured live:
+  119 connections against 8 records on one edge. The two have different
+  denominators, so a ratio between them is meaningless rather than merely
+  inflated.
+
+  Useful for ranking: an executable contributing far more records opened far
+  more connections, which is the comparison an operator wants.
+  """
+  records: Int!
   "When this executable was last observed on the edge."
   lastSeen: String!
 }

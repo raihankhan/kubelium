@@ -233,6 +233,15 @@ type NodeRef struct {
 
 // ContainerRef is one container in a pod.
 type ContainerRef struct {
+	// ID is the runtime container ID, prefix stripped ("<64hex>").
+	//
+	// Carried so a process can be attributed to the container it actually ran
+	// in rather than to whichever container happens to be first in the pod. The
+	// sensor's record carries the container ID for the socket's process, and
+	// matching it here is what makes the image on an edge process a fact rather
+	// than a guess -- which matters most on a pod with a sidecar, where the
+	// first container is frequently not the one that opened the connection.
+	ID string `json:"id,omitempty"`
 	// Name is the container name within the pod ("nginx", "istio-proxy").
 	Name string `json:"name,omitempty"`
 	// Image is the image reference ("docker.io/library/nginx:1.27").
@@ -253,19 +262,52 @@ func nodeKey(kind NodeKind, id string) string {
 	return string(kind) + ":" + id
 }
 
-// firstImage returns the container image on a resolved node, or "".
+// imageForContainer returns the image of the container a process actually ran in.
 //
-// A node can carry several containers, and which one a given process ran in is
-// not something the record says -- the sensor resolves a container ID, not a
-// process-to-container mapping. Taking the first image is therefore a hint
-// rather than a claim, and the EdgeProcess.Image doc comment says so. An
-// operator who needs certainty should read the container list in the node
-// drawer, which is authoritative.
-func firstImage(n NodeRef) string {
+// It matches the record's container ID against the resolved node's containers,
+// so a pod running a sidecar reports the image of the container that opened the
+// socket rather than whichever one is first in the pod's status. That
+// distinction is the point: "which container" is how an operator separates an
+// attacker's foothold from the application, and taking the first container made
+// it wrong exactly where it mattered most.
+//
+// The ID is compared with the runtime prefix stripped on both sides, because the
+// sensor derives it from a cgroup path ("cri-containerd-<id>.scope") while the
+// mirror reports the Pod status form ("containerd://<id>").
+//
+// It falls back to the pod's first image when there is no match: a record whose
+// container ID was not resolved still yields something more useful than an empty
+// string, and the fallback is what the field previously always did.
+func imageForContainer(containerID string, n NodeRef) string {
+	if containerID == "" {
+		return ""
+	}
+	want := normalizeContainerID(containerID)
+	for _, c := range n.Containers {
+		if c.ID != "" && normalizeContainerID(c.ID) == want {
+			return c.Image
+		}
+	}
 	if len(n.Containers) == 0 {
 		return ""
 	}
 	return n.Containers[0].Image
+}
+
+// normalizeContainerID strips a runtime scheme or cgroup prefix from a
+// container ID, leaving the bare hex.
+func normalizeContainerID(id string) string {
+	if i := strings.LastIndex(id, "://"); i >= 0 {
+		id = id[i+3:]
+	}
+	// "cri-containerd-<id>.scope" from a cgroup path.
+	if strings.HasSuffix(id, ".scope") {
+		id = strings.TrimSuffix(id, ".scope")
+	}
+	if i := strings.LastIndex(id, "-"); i >= 0 && len(id)-i-1 == 64 {
+		id = id[i+1:]
+	}
+	return id
 }
 
 // Decode converts a sensor record into an Observation.
@@ -350,8 +392,9 @@ func DecodeWithSelf(
 		// The image comes from the resolved source node, not the raw record: the
 		// identity mirror is what turns a container ID into an image reference,
 		// and reading the record directly would miss every pod resolved through
-		// the mirror.
-		Image: firstImage(src),
+		// the mirror. The record's container ID selects WHICH of the node's
+		// containers, so a sidecar pod reports the right one.
+		Image: imageForContainer(r.Container.ID, src),
 	}
 
 	return obs, src, dst, true, nil

@@ -105,8 +105,18 @@ type EdgeProcess struct {
 	// first image rather than the one this process ran in. The container list in the
 	// node drawer is authoritative.
 	Image *string `json:"image,omitempty"`
-	// Distinct flows this executable opened on the edge.
-	Flows int `json:"flows"`
+	// Records this executable contributed to the edge.
+	//
+	// NOT a flow count. A flow emits several kernel events, so this over-counts by
+	// that factor -- but it can also under-count, because `connections` counts every
+	// flow while this counts only records that carried a process. Measured live:
+	// 119 connections against 8 records on one edge. The two have different
+	// denominators, so a ratio between them is meaningless rather than merely
+	// inflated.
+	//
+	// Useful for ranking: an executable contributing far more records opened far
+	// more connections, which is the comparison an operator wants.
+	Records int `json:"records"`
 	// When this executable was last observed on the edge.
 	LastSeen string `json:"lastSeen"`
 }

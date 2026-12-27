@@ -93,8 +93,8 @@ func TestSameExecutableDeduplicatesOnCommNotPID(t *testing.T) {
 	if procs[0].PID != 10 {
 		t.Errorf("pid = %d, want the newest (10)", procs[0].PID)
 	}
-	if procs[0].Flows != 10 {
-		t.Errorf("flows = %d, want 10", procs[0].Flows)
+	if procs[0].Records != 10 {
+		t.Errorf("records = %d, want 10", procs[0].Records)
 	}
 }
 
@@ -151,7 +151,7 @@ func TestSnapshotDoesNotAliasBucketProcesses(t *testing.T) {
 	// Mutate what the caller was handed, the way a consumer adjusting a field
 	// would. A correct implementation leaves the store untouched.
 	snap[0].Stats.Processes[0].Comm = "MUTATED"
-	snap[0].Stats.Processes[0].Flows = 99999
+	snap[0].Stats.Processes[0].Records = 99999
 
 	fresh := s.Snapshot()
 	got := fresh[0].Stats.Processes[0]
@@ -159,8 +159,8 @@ func TestSnapshotDoesNotAliasBucketProcesses(t *testing.T) {
 		t.Errorf("store saw the caller's mutation: comm = %q, want curl; the "+
 			"snapshot aliases a live bucket", got.Comm)
 	}
-	if got.Flows != 1 {
-		t.Errorf("store saw the caller's mutation: flows = %d, want 1", got.Flows)
+	if got.Records != 1 {
+		t.Errorf("store saw the caller's mutation: records = %d, want 1", got.Records)
 	}
 }
 
@@ -177,9 +177,9 @@ func TestSnapshotUnionsProcessesAcrossBuckets(t *testing.T) {
 	if len(procs) != 1 {
 		t.Fatalf("got %d entries for one executable across two buckets, want 1", len(procs))
 	}
-	if procs[0].Flows != 2 {
-		t.Errorf("flows = %d, want 2; a max would under-count whichever slice "+
-			"was smaller", procs[0].Flows)
+	if procs[0].Records != 2 {
+		t.Errorf("records = %d, want 2; a max would under-count whichever "+
+			"slice was smaller", procs[0].Records)
 	}
 }
 
@@ -216,5 +216,72 @@ func TestDecodeCarriesProcessOnObservation(t *testing.T) {
 	}
 	if obs.Process.PID != 42 {
 		t.Errorf("observation pid = %d, want 42", obs.Process.PID)
+	}
+}
+
+// TestProcessGetsItsOwnContainerImage is the reason ContainerRef carries an ID.
+//
+// A pod with a sidecar is where taking the first container is wrong in the way
+// that matters: the debug sidecar opening an outbound connection would be
+// attributed to the application image.
+func TestProcessGetsItsOwnContainerImage(t *testing.T) {
+	node := NodeRef{
+		Key:  "pod:web",
+		Kind: NodePod,
+		Containers: []ContainerRef{
+			{ID: "aaaa", Name: "app", Image: "example/app:1.0"},
+			{ID: "bbbb", Name: "debug", Image: "nicolaka/netshoot:latest"},
+		},
+	}
+
+	if got := imageForContainer("bbbb", node); got != "nicolaka/netshoot:latest" {
+		t.Errorf("image = %q, want the sidecar's image; the first container is %q",
+			got, node.Containers[0].Image)
+	}
+	if got := imageForContainer("aaaa", node); got != "example/app:1.0" {
+		t.Errorf("image = %q, want the app image", got)
+	}
+}
+
+// TestContainerIDPrefixesAreNormalised: the sensor derives an ID from a cgroup
+// path while the mirror reports the Pod status form, so both must reduce to the
+// same bare hex.
+func TestContainerIDPrefixesAreNormalised(t *testing.T) {
+	const hex = "f98a942307b87113869d9e988798abc6d0b02fb67a2786921e3abe61ce8a622a"
+	for _, form := range []string{
+		hex,
+		"containerd://" + hex,
+		"cri-containerd-" + hex + ".scope",
+		"docker://" + hex,
+	} {
+		if got := normalizeContainerID(form); got != hex {
+			t.Errorf("normalizeContainerID(%q) = %q, want %q", form, got, hex)
+		}
+	}
+}
+
+// TestImageFallsBackWhenContainerUnmatched keeps a partially-resolved record
+// useful rather than blank, and never invents an image that is not on the node.
+func TestImageFallsBackWhenContainerUnmatched(t *testing.T) {
+	node := NodeRef{
+		Containers: []ContainerRef{{ID: "aaaa", Name: "app", Image: "example/app:1.0"}},
+	}
+
+	if got := imageForContainer("cccc", node); got != "example/app:1.0" {
+		t.Errorf("unmatched ID = %q, want the fallback to the pod's first image", got)
+	}
+	if got := imageForContainer("", node); got != "" {
+		t.Errorf("empty ID = %q, want \"\"; there is no container to attribute", got)
+	}
+	if got := imageForContainer("aaaa", NodeRef{}); got != "" {
+		t.Errorf("no containers = %q, want \"\"", got)
+	}
+}
+
+// TestHostProcessHasNoImage: a host process runs in no container, so claiming an
+// image for it would be a fabrication.
+func TestHostProcessHasNoImage(t *testing.T) {
+	if got := imageForContainer("anything", NodeRef{Key: "host:x", Kind: NodeHost}); got != "" {
+		t.Errorf("host process image = %q, want \"\"", got)
 	}
 }
