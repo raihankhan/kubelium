@@ -111,6 +111,26 @@ func toGraphNode(n graph.Node) Node {
 	}
 }
 
+// toGraphEdgeProcesses maps edge processes to the schema type.
+//
+// [EdgeProcess!]! so a client can tell "none seen" from "field missing": the
+// latter would mean the server is older than the query, which is a different
+// problem from a quiet edge.
+func toGraphEdgeProcesses(ps []graph.EdgeProcess) []EdgeProcess {
+	out := make([]EdgeProcess, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, EdgeProcess{
+			Pid:      int(p.PID),
+			Comm:     optString(p.Comm),
+			ExePath:  optString(p.ExePath),
+			Image:    optString(p.Image),
+			Flows:    int(p.Flows),
+			LastSeen: p.LastSeen.UTC().Format(time.RFC3339Nano),
+		})
+	}
+	return out
+}
+
 // buildTopology renders a view at a level.
 func buildTopology(in TopologyInput, level Level) graph.Topology {
 	edges := make([]graph.InputEdge, 0, len(in.Edges))
@@ -129,6 +149,7 @@ func buildTopology(in TopologyInput, level Level) graph.Topology {
 			Outbound:         e.Outbound,
 			UnknownDirection: e.UnknownDirection,
 			LastSeen:         e.LastSeen,
+			Processes:        e.Processes,
 		})
 	}
 
@@ -267,6 +288,7 @@ func toGraphQL(t graph.Topology) *Topology {
 			Outbound:         int(e.Outbound),
 			UnknownDirection: int(e.UnknownDirection),
 			LastSeen:         e.LastSeen.UTC().Format(time.RFC3339Nano),
+			Processes:        toGraphEdgeProcesses(e.Processes),
 		})
 	}
 

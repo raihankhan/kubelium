@@ -29,6 +29,7 @@ const TOPOLOGY_FIELDS = `
     id src dst protocol portClass
     connections newFlows closedFlows truncated errors lastSeen
     inbound outbound unknownDirection
+    processes { pid comm exePath image flows lastSeen }
   }
 `;
 

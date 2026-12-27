@@ -132,6 +132,14 @@ type ingestTopology struct {
 			Outbound    uint64    `json:"outbound"`
 			Unknown     uint64    `json:"unknownDirection"`
 			LastSeen    time.Time `json:"lastSeen"`
+			Processes   []struct {
+				PID      uint32    `json:"pid"`
+				Comm     string    `json:"comm"`
+				ExePath  string    `json:"exePath"`
+				Image    string    `json:"image"`
+				Flows    uint64    `json:"flows"`
+				LastSeen time.Time `json:"lastSeen"`
+			} `json:"processes"`
 		} `json:"stats"`
 		Src ingestNode `json:"src"`
 		Dst ingestNode `json:"dst"`
@@ -149,6 +157,31 @@ type ingestStatus struct {
 // identityStatus is the identity service's /v1/status response.
 type identityStatus struct {
 	Synced bool `json:"synced"`
+}
+
+// convertEdgeProcesses maps trace-ingest's wire shape to the graph's.
+//
+// The anonymous struct above exists so the JSON shape is declared where it is
+// read; this is the boundary where it becomes a named type.
+func convertEdgeProcesses(in []struct {
+	PID      uint32    `json:"pid"`
+	Comm     string    `json:"comm"`
+	ExePath  string    `json:"exePath"`
+	Image    string    `json:"image"`
+	Flows    uint64    `json:"flows"`
+	LastSeen time.Time `json:"lastSeen"`
+}) []EdgeProcess {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]EdgeProcess, 0, len(in))
+	for _, p := range in {
+		out = append(out, EdgeProcess{
+			PID: p.PID, Comm: p.Comm, ExePath: p.ExePath,
+			Image: p.Image, Flows: p.Flows, LastSeen: p.LastSeen,
+		})
+	}
+	return out
 }
 
 // Fetch builds the Input for a view.
@@ -175,6 +208,7 @@ func (s *Source) Fetch(ctx context.Context) (Input, error) {
 			Outbound:         e.Stats.Outbound,
 			UnknownDirection: e.Stats.Unknown,
 			LastSeen:         e.Stats.LastSeen,
+			Processes:        convertEdgeProcesses(e.Stats.Processes),
 		})
 	}
 

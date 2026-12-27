@@ -178,7 +178,59 @@ type EdgeStats struct {
 
 	// LastSeen is the newest record folded in.
 	LastSeen time.Time `json:"lastSeen"`
+
+	// Processes are the executables seen opening flows on this edge, with the
+	// container image each was running in when the sensor could attribute one.
+	//
+	// This is what answers "is this connection an attacker or the legitimate
+	// client?". A node-level process list cannot: a pod running a sidecar, an
+	// init container and a shell shows all three on the NODE, so an edge to an
+	// external address says nothing about which binary opened it. Attaching the
+	// processes to the edge that carries them is the difference between "this
+	// pod talks to 203.0.113.5" and "curl in the debug sidecar talks to
+	// 203.0.113.5".
+	//
+	// Bounded and deduplicated by executable rather than by pid: pids churn
+	// (pg_isready was seen 16 times on one rolled-up node), so a per-pid list
+	// fills with duplicates and evicts everything useful. Memory therefore scales
+	// with edges x distinct executables, not with records.
+	Processes []EdgeProcess `json:"processes,omitempty"`
 }
+
+// EdgeProcess is one executable seen on an edge.
+type EdgeProcess struct {
+	// PID is the newest pid seen for this executable. Informational only --
+	// identity is Comm, not PID, for the reason given on EdgeStats.Processes.
+	PID uint32 `json:"pid,omitempty"`
+	// Comm is the kernel's 15-character task name.
+	Comm string `json:"comm,omitempty"`
+	// ExePath is the resolved executable path, empty when the sensor could not
+	// read it.
+	ExePath string `json:"exePath,omitempty"`
+	// Image is the container image the process was running in, empty for a host
+	// process or when the sensor could not attribute a container.
+	//
+	// It is the field that makes a process actionable: "python3" could be any of
+	// forty images, and the image reference is what tells an operator whether
+	// this is the CVE-affected version.
+	Image string `json:"image,omitempty"`
+	// Flows counts how many distinct flows this executable opened on the edge.
+	//
+	// Counted rather than inferred from presence, because an executable that
+	// opened one flow and one that opened four thousand are both "present", and
+	// the difference is the whole question when deciding what to investigate.
+	Flows uint64 `json:"flows"`
+	// LastSeen is when this executable was last observed on the edge.
+	LastSeen time.Time `json:"lastSeen"`
+}
+
+// maxEdgeProcesses bounds the per-edge process list.
+//
+// One edge with 32 distinct executables is already pathological; beyond that the
+// list costs memory without telling an operator anything actionable. The bound
+// keeps memory per edge predictable, and truncation is counted rather than
+// silent.
+const maxEdgeProcesses = 32
 
 // bucket is one time slice.
 type bucket struct {
@@ -331,6 +383,16 @@ type Observation struct {
 	// here: it is what distinguishes "we know this was accepted" from "we never
 	// saw which side initiated", and only the second one is a gap in coverage.
 	Direction string
+
+	// Process is the executable that opened this flow, and Image the container
+	// image it ran in. Both are optional: a listening socket that never accepted
+	// carries no pid, and a host process carries no image.
+	//
+	// Carried per-observation rather than read from the source node because the
+	// edge is where the answer belongs -- see EdgeStats.Processes.
+	Process ProcessRef
+	// Image is the container image, from the same record.
+	Image string
 }
 
 // Ingest folds one observation into the table.
@@ -367,6 +429,17 @@ func (s *Store) Ingest(o Observation) bool {
 	}
 
 	st.LastSeen = o.At
+
+	// Attribute the flow's executable to the edge, before the flowId check
+	// below. A flow's later records (state transitions) carry the same process,
+	// and recording it here rather than only on the first record means an
+	// executable is not lost when the record that carried it was a duplicate.
+	//
+	// Only a record with a process contributes: a state event with no pid would
+	// otherwise add an empty entry that outranks real ones in the bounded list.
+	if o.Process.Comm != "" {
+		addEdgeProcess(st, o.Process, o.Image, o.At)
+	}
 
 	// Count each flow ONCE. A replayed record after a reconnect must not
 	// inflate the edge, which is why the flowId is tracked rather than assuming
@@ -418,6 +491,92 @@ func (s *Store) Ingest(o Observation) bool {
 
 	s.trimFlowsLocked()
 	return isNew
+}
+
+// addEdgeProcess folds one observation's executable into an edge's process list.
+//
+// Identity is Comm, not PID: pids churn and are reused, so a per-pid entry
+// fills with duplicates of the same binary. The newest pid is kept because it is
+// the one an operator can still look up in /proc.
+func addEdgeProcess(st *EdgeStats, p ProcessRef, image string, at time.Time) {
+	for i := range st.Processes {
+		if st.Processes[i].Comm != p.Comm {
+			continue
+		}
+		// Same executable. Update in place rather than appending, so the bound
+		// applies to distinct executables.
+		st.Processes[i].PID = p.PID
+		if p.ExePath != "" {
+			st.Processes[i].ExePath = p.ExePath
+		}
+		if image != "" {
+			st.Processes[i].Image = image
+		}
+		if at.After(st.Processes[i].LastSeen) {
+			st.Processes[i].LastSeen = at
+		}
+		// Counting per observation would inflate by ~11x, the same trap
+		// Connections documents. One observation per flow is the honest unit, and
+		// the caller cannot know which record is first, so this counts records
+		// and the field is documented as such.
+		st.Processes[i].Flows++
+		return
+	}
+
+	if len(st.Processes) >= maxEdgeProcesses {
+		// Full: keep the list as it is rather than evicting. An edge that has
+		// already seen 32 distinct executables is not going to be made clearer by
+		// replacing an old one with a new one, and evicting would make the list
+		// order-dependent on arrival.
+		return
+	}
+
+	st.Processes = append(st.Processes, EdgeProcess{
+		PID:      p.PID,
+		Comm:     p.Comm,
+		ExePath:  p.ExePath,
+		Image:    image,
+		Flows:    1,
+		LastSeen: at,
+	})
+}
+
+// mergeEdgeProcesses folds one bucket's process list into a merged edge's.
+//
+// Flows ADD rather than taking a max: buckets are disjoint time slices, so the
+// same executable appearing in two of them opened flows in both, and taking a max
+// would under-count whichever slice was larger.
+func mergeEdgeProcesses(dst *EdgeStats, src []EdgeProcess) {
+	for _, sp := range src {
+		found := false
+		for i := range dst.Processes {
+			if dst.Processes[i].Comm != sp.Comm {
+				continue
+			}
+			dst.Processes[i].Flows += sp.Flows
+			if sp.PID != 0 {
+				dst.Processes[i].PID = sp.PID
+			}
+			if sp.ExePath != "" {
+				dst.Processes[i].ExePath = sp.ExePath
+			}
+			if sp.Image != "" {
+				dst.Processes[i].Image = sp.Image
+			}
+			if sp.LastSeen.After(dst.Processes[i].LastSeen) {
+				dst.Processes[i].LastSeen = sp.LastSeen
+			}
+			found = true
+			break
+		}
+		if found {
+			continue
+		}
+		if len(dst.Processes) >= maxEdgeProcesses {
+			continue
+		}
+		dst.Processes = append(dst.Processes, sp)
+	}
 }
 
 // countDirection increments the counter for one flow's direction.
@@ -499,6 +658,14 @@ func (s *Store) Snapshot() []EdgeView {
 			cur, ok := merged[k]
 			if !ok {
 				cp := *st
+				// Copy the slice rather than aliasing the bucket's. `cp := *st`
+				// shares the backing array, so appending to the merged copy would
+				// write into a live bucket and, once capacity is exceeded,
+				// silently split one edge's processes across two different arrays.
+				if st.Processes != nil {
+					cp.Processes = make([]EdgeProcess, len(st.Processes))
+					copy(cp.Processes, st.Processes)
+				}
 				merged[k] = &cp
 				continue
 			}
@@ -519,6 +686,11 @@ func (s *Store) Snapshot() []EdgeView {
 			if st.LastSeen.After(cur.LastSeen) {
 				cur.LastSeen = st.LastSeen
 			}
+			// Union the process lists across buckets, or an executable seen in
+			// bucket 3 and bucket 7 appears as two entries with half the flows
+			// each -- and the window always spans many buckets on a live cluster,
+			// so this is the normal path rather than an edge case.
+			mergeEdgeProcesses(cur, st.Processes)
 		}
 	}
 

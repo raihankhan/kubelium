@@ -58,10 +58,20 @@ type ComplexityRoot struct {
 		NewFlows         func(childComplexity int) int
 		Outbound         func(childComplexity int) int
 		PortClass        func(childComplexity int) int
+		Processes        func(childComplexity int) int
 		Protocol         func(childComplexity int) int
 		Src              func(childComplexity int) int
 		Truncated        func(childComplexity int) int
 		UnknownDirection func(childComplexity int) int
+	}
+
+	EdgeProcess struct {
+		Comm     func(childComplexity int) int
+		ExePath  func(childComplexity int) int
+		Flows    func(childComplexity int) int
+		Image    func(childComplexity int) int
+		LastSeen func(childComplexity int) int
+		Pid      func(childComplexity int) int
 	}
 
 	Finding struct {
@@ -271,6 +281,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Edge.PortClass(childComplexity), true
+	case "Edge.processes":
+		if e.ComplexityRoot.Edge.Processes == nil {
+			break
+		}
+
+		return e.ComplexityRoot.Edge.Processes(childComplexity), true
 	case "Edge.protocol":
 		if e.ComplexityRoot.Edge.Protocol == nil {
 			break
@@ -295,6 +311,43 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Edge.UnknownDirection(childComplexity), true
+
+	case "EdgeProcess.comm":
+		if e.ComplexityRoot.EdgeProcess.Comm == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.Comm(childComplexity), true
+	case "EdgeProcess.exePath":
+		if e.ComplexityRoot.EdgeProcess.ExePath == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.ExePath(childComplexity), true
+	case "EdgeProcess.flows":
+		if e.ComplexityRoot.EdgeProcess.Flows == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.Flows(childComplexity), true
+	case "EdgeProcess.image":
+		if e.ComplexityRoot.EdgeProcess.Image == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.Image(childComplexity), true
+	case "EdgeProcess.lastSeen":
+		if e.ComplexityRoot.EdgeProcess.LastSeen == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.LastSeen(childComplexity), true
+	case "EdgeProcess.pid":
+		if e.ComplexityRoot.EdgeProcess.Pid == nil {
+			break
+		}
+
+		return e.ComplexityRoot.EdgeProcess.Pid(childComplexity), true
 
 	case "Finding.detail":
 		if e.ComplexityRoot.Finding.Detail == nil {
@@ -768,8 +821,28 @@ func (ec *executionContext) childFields_Edge(ctx context.Context, field graphql.
 		return ec.fieldContext_Edge_unknownDirection(ctx, field)
 	case "lastSeen":
 		return ec.fieldContext_Edge_lastSeen(ctx, field)
+	case "processes":
+		return ec.fieldContext_Edge_processes(ctx, field)
 	}
 	return nil, fmt.Errorf("no field named %q was found under type Edge", field.Name)
+}
+
+func (ec *executionContext) childFields_EdgeProcess(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "pid":
+		return ec.fieldContext_EdgeProcess_pid(ctx, field)
+	case "comm":
+		return ec.fieldContext_EdgeProcess_comm(ctx, field)
+	case "exePath":
+		return ec.fieldContext_EdgeProcess_exePath(ctx, field)
+	case "image":
+		return ec.fieldContext_EdgeProcess_image(ctx, field)
+	case "flows":
+		return ec.fieldContext_EdgeProcess_flows(ctx, field)
+	case "lastSeen":
+		return ec.fieldContext_EdgeProcess_lastSeen(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type EdgeProcess", field.Name)
 }
 
 func (ec *executionContext) childFields_Finding(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
@@ -1638,6 +1711,176 @@ func (ec *executionContext) _Edge_lastSeen(ctx context.Context, field graphql.Co
 }
 func (ec *executionContext) fieldContext_Edge_lastSeen(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("Edge", field, false, false, "String")
+}
+
+func (ec *executionContext) _Edge_processes(ctx context.Context, field graphql.CollectedField, obj *Edge) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Edge_processes(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Processes, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v []EdgeProcess) graphql.Marshaler {
+			return ec.marshalNEdgeProcess2ᚕgithubᚗcomᚋraihankhanᚋkubeliumᚋinternalᚋgraphᚋgraphqlᚐEdgeProcessᚄ(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Edge_processes(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Edge",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_EdgeProcess(ctx, field)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _EdgeProcess_pid(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_pid(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Pid, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v int) graphql.Marshaler {
+			return ec.marshalNInt2int(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_pid(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "Int")
+}
+
+func (ec *executionContext) _EdgeProcess_comm(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_comm(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Comm, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOString2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_comm(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "String")
+}
+
+func (ec *executionContext) _EdgeProcess_exePath(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_exePath(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.ExePath, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOString2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_exePath(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "String")
+}
+
+func (ec *executionContext) _EdgeProcess_image(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_image(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Image, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+			return ec.marshalOString2ᚖstring(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_image(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "String")
+}
+
+func (ec *executionContext) _EdgeProcess_flows(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_flows(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Flows, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v int) graphql.Marshaler {
+			return ec.marshalNInt2int(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_flows(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "Int")
+}
+
+func (ec *executionContext) _EdgeProcess_lastSeen(ctx context.Context, field graphql.CollectedField, obj *EdgeProcess) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_EdgeProcess_lastSeen(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.LastSeen, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+			return ec.marshalNString2string(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_EdgeProcess_lastSeen(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("EdgeProcess", field, false, false, "String")
 }
 
 func (ec *executionContext) _Finding_overlay(ctx context.Context, field graphql.CollectedField, obj *Finding) (ret graphql.Marshaler) {
@@ -4212,6 +4455,69 @@ func (ec *executionContext) _Edge(ctx context.Context, sel ast.SelectionSet, obj
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "processes":
+			out.Values[i] = ec._Edge_processes(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	if n := len(deferred.Defers); n > 0 {
+		atomic.AddInt32(&ec.Deferred, int32(min(n, math.MaxInt32)))
+		ec.ProcessDeferredGroup(deferred)
+	}
+
+	return out
+}
+
+var edgeProcessImplementors = []string{"EdgeProcess"}
+
+func (ec *executionContext) _EdgeProcess(ctx context.Context, sel ast.SelectionSet, obj *EdgeProcess) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, edgeProcessImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := graphql.NewDeferredGroup(ctx)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("EdgeProcess")
+		case "pid":
+			out.Values[i] = ec._EdgeProcess_pid(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "comm":
+			out.Values[i] = ec._EdgeProcess_comm(ctx, field, obj)
+			if out.Values[i] == graphql.RequiredNull {
+				out.Invalids++
+			}
+		case "exePath":
+			out.Values[i] = ec._EdgeProcess_exePath(ctx, field, obj)
+			if out.Values[i] == graphql.RequiredNull {
+				out.Invalids++
+			}
+		case "image":
+			out.Values[i] = ec._EdgeProcess_image(ctx, field, obj)
+			if out.Values[i] == graphql.RequiredNull {
+				out.Invalids++
+			}
+		case "flows":
+			out.Values[i] = ec._EdgeProcess_flows(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "lastSeen":
+			out.Values[i] = ec._EdgeProcess_lastSeen(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -5195,6 +5501,26 @@ func (ec *executionContext) marshalNEdge2ᚕgithubᚗcomᚋraihankhanᚋkubelium
 		fc := graphql.GetFieldContext(ctx)
 		fc.Result = &v[i]
 		return ec.marshalNEdge2githubᚗcomᚋraihankhanᚋkubeliumᚋinternalᚋgraphᚋgraphqlᚐEdge(ctx, sel, v[i])
+	})
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNEdgeProcess2githubᚗcomᚋraihankhanᚋkubeliumᚋinternalᚋgraphᚋgraphqlᚐEdgeProcess(ctx context.Context, sel ast.SelectionSet, v EdgeProcess) graphql.Marshaler {
+	return ec._EdgeProcess(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNEdgeProcess2ᚕgithubᚗcomᚋraihankhanᚋkubeliumᚋinternalᚋgraphᚋgraphqlᚐEdgeProcessᚄ(ctx context.Context, sel ast.SelectionSet, v []EdgeProcess) graphql.Marshaler {
+	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
+		fc := graphql.GetFieldContext(ctx)
+		fc.Result = &v[i]
+		return ec.marshalNEdgeProcess2githubᚗcomᚋraihankhanᚋkubeliumᚋinternalᚋgraphᚋgraphqlᚐEdgeProcess(ctx, sel, v[i])
 	})
 
 	for _, e := range ret {

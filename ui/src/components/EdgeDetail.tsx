@@ -2,7 +2,12 @@
 
 "use client";
 
-import type { SeriesPoint, TopologyEdge, TopologyNode } from "@/lib/types";
+import type {
+  EdgeProcess,
+  SeriesPoint,
+  TopologyEdge,
+  TopologyNode,
+} from "@/lib/types";
 
 interface EdgeDetailProps {
   edge: TopologyEdge;
@@ -118,6 +123,62 @@ export function EdgeDetail({
             ? "Direction is set only by a connect or accept event, so a socket already open when the sensor started — or one whose correlation entry was evicted — has none. These are reported as not observed rather than assumed outbound: an inbound connection from the public internet is what this graph exists to surface, so a fabricated one is worse than a missing one."
             : "Every flow on this edge had its direction observed."}
         </p>
+      </div>
+
+      {/*
+        Which binary opened these flows.
+
+        This is the section that answers "is this an attacker or the legitimate
+        client?". Everything above it says an edge exists and how much crossed
+        it; nothing says WHO. A node's own process list cannot answer it either
+        -- a pod running a sidecar, an init container and a shell shows all three
+        on the node, so the edge would say only that the pod talked to the
+        address. Naming the executable on the edge that carries it is the
+        difference between "this pod talks to 203.0.113.5" and "curl in the
+        debug sidecar talks to 203.0.113.5".
+
+        Sorted by flow count, because the executable that opened four thousand
+        flows and the one that opened a single connection are both "present" and
+        the difference is the whole question.
+      */}
+      <div className="panel__section">
+        <h3 className="panel__heading">Opened by</h3>
+        {edge.processes.length > 0 ? (
+          <>
+            <ul className="panel__list">
+              {sortedProcesses(edge.processes).map((p) => (
+                <li key={p.comm ?? `pid-${p.pid}`} className="panel__endpoint">
+                  <span className="panel__endpoint-name">
+                    {p.comm ?? "(unresolved)"}
+                  </span>
+                  <span className="panel__endpoint-meta">
+                    {p.flows.toLocaleString()}{" "}
+                    {p.flows === 1 ? "flow" : "flows"}
+                    {p.exePath ? ` · ${p.exePath}` : ""}
+                    {p.image ? ` · ${p.image}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="panel__note">
+              Counts are records, not distinct flows: a flow emits several kernel
+              events, so this over-counts by roughly the same factor{" "}
+              <code>connections</code> documents. The image is the pod&apos;s
+              first container rather than the one this process ran in — the sensor
+              resolves a container ID, not a process-to-container mapping — so
+              treat it as a hint and read the container list in the node drawer
+              for certainty.
+            </p>
+          </>
+        ) : (
+          <p className="panel__note">
+            No process was attributed to this edge. That is a real state rather
+            than a gap: a listening socket that never accepted a connection
+            carries no pid, and a flow whose correlation entry was evicted from
+            the sensor&apos;s table before a process could be resolved carries
+            none either.
+          </p>
+        )}
       </div>
 
       {/*
@@ -247,6 +308,16 @@ function Sparkline({
       <path className="spark__line" d={line} />
     </svg>
   );
+}
+
+/**
+ * sortedProcesses orders by flow count, descending.
+ *
+ * A copy rather than an in-place sort: the array comes from the GraphQL
+ * response, and mutating it would reorder the caller's data on every render.
+ */
+function sortedProcesses(ps: EdgeProcess[]): EdgeProcess[] {
+  return [...ps].sort((a, b) => b.flows - a.flows);
 }
 
 function formatAge(iso: string): string {

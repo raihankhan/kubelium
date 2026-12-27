@@ -98,7 +98,11 @@ const KIND_LABEL: Record<NodeKind, string> = {
   WORKLOAD: "Workload",
   POD: "Pod",
   SERVICE: "Service",
-  HOST: "Cluster node",
+  // "Host process", not "Cluster node". A HOST node is a systemd unit running
+  // ON a node — k3s.service, consul.service — and labelling it "Cluster node"
+  // made a single-node cluster look like it had thirteen nodes, each named after
+  // a unit. The node it runs on is drawn as the sub-line above.
+  HOST: "Host process",
   EXTERNAL: "External address",
   UNKNOWN: "Unattributed",
   // "LAN peer" rather than "Private address": the point is that this is a
@@ -269,6 +273,25 @@ export function TopologyNodeView({ data, selected }: NodeProps<Node<NodeData>>) 
         {level !== "NAMESPACE" && n.namespace ? (
           <div className="tnode__sub" title={`Namespace ${n.namespace}`}>
             {n.namespace}
+          </div>
+        ) : null}
+        {/*
+          The cluster node, on a HOST node.
+
+          A HOST node's label is a systemd unit — k3s.service, consul.service,
+          session-8453.scope — and the card drew only that, so a single-node
+          cluster appeared to have thirteen cluster nodes. Measured on the
+          reference cluster: one node (bm-54-39), thirteen HOST entries, all
+          keyed host:bm-54-39/<unit>. "k3s.service" reading as a second machine
+          is the worst version of that, because it is the most plausible-looking
+          wrong answer.
+
+          The node name is what makes the relationship legible, so it belongs on
+          the card rather than only in the drawer.
+        */}
+        {n.kind === "HOST" && n.clusterNode ? (
+          <div className="tnode__sub" title={`Cluster node ${n.clusterNode}`}>
+            {n.clusterNode}
           </div>
         ) : null}
         <div className="tnode__meta">
