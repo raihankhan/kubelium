@@ -75,6 +75,7 @@ type Agent struct {
 	lastFlowEvicted       uint64
 	lastRingbufFailures   uint64
 	lastMapUpdateFailures uint64
+	lastCorrelationMisses uint64
 
 	// udp aggregates UDP/DNS observations over a bounded window. UDP is never
 	// folded into the TCP flow table (PLAN.md §6.6).
@@ -745,6 +746,7 @@ func (a *Agent) reportCounters() {
 	for _, m := range a.loader.MapInfos() {
 		if m.Name == bpf.MapActiveSockets {
 			a.metrics.SocketCache.Set(float64(m.Entries))
+			a.metrics.SocketCacheCapacity.Set(float64(m.MaxEntries))
 		}
 	}
 
@@ -753,6 +755,12 @@ func (a *Agent) reportCounters() {
 			func(d float64) { a.metrics.RingbufFailures.Add(d) })
 		a.addCounterDelta(&a.lastMapUpdateFailures, kc[bpf.CounterMapUpdateFail.Name()],
 			func(d float64) { a.metrics.EventsDropped.WithLabelValues("map_update_failure").Add(d) })
+		// The correlation lookup is the only source of identity for a flow's
+		// source, so this is the counter that explains `unknown:unattributed`.
+		// It was reachable only via the status socket; measured live at 144,832
+		// and climbing while every scrapeable counter read zero.
+		a.addCounterDelta(&a.lastCorrelationMisses, kc[bpf.CounterCorrelationMiss.Name()],
+			func(d float64) { a.metrics.CorrelationMisses.Add(d) })
 	}
 
 	a.log.Info().
@@ -767,6 +775,7 @@ func (a *Agent) reportCounters() {
 			Uint64("eventsSubmitted", kc[bpf.CounterEventsSubmitted.Name()]).
 			Uint64("ringbufReserveFailures", kc[bpf.CounterRingbufReserveFail.Name()]).
 			Uint64("mapUpdateFailures", kc[bpf.CounterMapUpdateFail.Name()]).
+			Uint64("correlationMisses", kc[bpf.CounterCorrelationMiss.Name()]).
 			Msg("kernel counters")
 	}
 }
