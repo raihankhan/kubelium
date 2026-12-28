@@ -100,7 +100,41 @@ const (
 // whose node uses a non-default range can set it. Until then a node configured
 // like the reference cluster over-reports edges, which is visible rather than
 // silently wrong.
-const ephemeralFrom = 32768
+const defaultEphemeralFrom = 32768
+
+// ephemeralFrom is the active threshold, overridable at startup.
+//
+// A package variable rather than a parameter because ClassifyPort is called from
+// 37 sites, nearly all of them tests, and threading a value through all of them
+// would be churn that obscures the change. It is written once, before any
+// listener starts, and read on the hot path -- so the store does not need a lock
+// for it, and SetEphemeralFrom's contract says so.
+var ephemeralFrom = defaultEphemeralFrom
+
+// SetEphemeralFrom overrides the client-port threshold.
+//
+// It exists because the node's real range cannot be read: /proc/sys/net resolves
+// per the READER's network namespace, and the sensor runs with hostPID but not
+// hostNetwork, so reaching the host's value needs CAP_SYS_ADMIN to setns into
+// /proc/1/ns/net. Measured on the reference cluster: reading from the sensor's
+// netns returned the pod's 32768-60999 while the host used 10000-65000.
+//
+// CAP_SYS_ADMIN is too large a grant for a port-classification heuristic in a
+// pod that already holds hostPID, BPF and PERFMON, and hostNetwork: true would
+// break self-address recognition, which depends on the sensor being in a
+// SEPARATE netns. So the value is configuration rather than a runtime read.
+//
+// A value <= 0 restores the default. Call it before serving.
+func SetEphemeralFrom(port int) {
+	if port <= 0 {
+		ephemeralFrom = defaultEphemeralFrom
+		return
+	}
+	ephemeralFrom = port
+}
+
+// EphemeralFrom reports the active threshold, for diagnostics.
+func EphemeralFrom() int { return ephemeralFrom }
 
 // ClassifyPort names the service a destination port reaches.
 //

@@ -83,6 +83,14 @@ spec:
               the default deployment lose enrichment the moment someone enabled
               a database alongside it.
             */}}
+            {{- if gt (int .Values.traceIngest.ephemeralFrom) 0 }}
+            {{- /*
+              Only passed when set, so an unset value leaves the built-in default
+              rather than sending --ephemeral-from=0 and relying on the flag's
+              own fallback.
+            */}}
+            - --ephemeral-from={{ .Values.traceIngest.ephemeralFrom }}
+            {{- end }}
             - --geo-network={{ .Values.traceIngest.geoip.network.enabled }}
             - --geo-city-http={{ .Values.traceIngest.geoip.network.cityHttp }}
             {{- if gt (int .Values.traceIngest.geoip.network.workers) 0 }}

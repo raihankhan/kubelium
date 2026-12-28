@@ -319,6 +319,27 @@ traceIngest:
   enabled: true
   replicas: 1
 
+  # ephemeralFrom is the low end of the NODE's `net.ipv4.ip_local_port_range`.
+  # Client ports at or above it collapse into one class, because a client port
+  # names nothing; below it the port number is kept, because "web -> db:5432" is
+  # the relationship.
+  #
+  # It is configuration rather than a runtime read because /proc/sys/net resolves
+  # per the READER's network namespace, and the sensor runs with hostPID but not
+  # hostNetwork. Reaching the host's value needs CAP_SYS_ADMIN to setns into
+  # /proc/1/ns/net, which this chart deliberately does not grant -- it is too
+  # large a grant for a port heuristic in a pod that already holds hostPID, BPF
+  # and PERFMON. hostNetwork: true is also wrong: self-address recognition
+  # depends on the sensor being in a SEPARATE netns.
+  #
+  # 0 keeps the built-in default of 32768, which is the Linux default. If your
+  # nodes use a different range, set it here -- otherwise client ports between
+  # your range start and 32768 each become their own edge. Measured on a node
+  # using 10000-65000: 1,145 edges on a single relationship, collapsing to 9.
+  #
+  # Check on a node:  cat /proc/sys/net/ipv4/ip_local_port_range
+  ephemeralFrom: 0
+
   image:
     repository: kubelium/trace-ingest
     tag: "0.1.0"
