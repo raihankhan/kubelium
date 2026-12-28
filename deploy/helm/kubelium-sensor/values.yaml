@@ -17,7 +17,7 @@ global:
 
 image:
   repository: kubelium/sensor
-  tag: "0.1.0"
+  tag: "0.1.2"
   # Pin by digest for production. A tag is mutable, so a tag alone cannot
   # guarantee that the audited image is the one that runs.
   digest: ""
@@ -342,7 +342,7 @@ traceIngest:
 
   image:
     repository: kubelium/trace-ingest
-    tag: "0.1.0"
+    tag: "0.1.2"
     digest: ""
     pullPolicy: IfNotPresent
 
@@ -484,7 +484,7 @@ identity:
 
   image:
     repository: kubelium/identity
-    tag: "0.1.0"
+    tag: "0.1.2"
     digest: ""
     pullPolicy: IfNotPresent
 
@@ -544,7 +544,7 @@ graphApi:
 
   image:
     repository: kubelium/graph-api
-    tag: "0.1.0"
+    tag: "0.1.2"
     digest: ""
     pullPolicy: IfNotPresent
 
@@ -586,7 +586,7 @@ ui:
 
   image:
     repository: kubelium/ui
-    tag: "0.1.0"
+    tag: "0.1.2"
     digest: ""
     pullPolicy: IfNotPresent
 
