@@ -285,3 +285,36 @@ func TestHostProcessHasNoImage(t *testing.T) {
 		t.Errorf("host process image = %q, want \"\"", got)
 	}
 }
+
+// TestSetEphemeralFromOverridesTheDefault covers the config knob that replaces
+// the runtime read: the node's real range cannot be read without CAP_SYS_ADMIN,
+// so an operator sets it instead.
+func TestSetEphemeralFromOverridesTheDefault(t *testing.T) {
+	t.Cleanup(func() { SetEphemeralFrom(0) })
+
+	if EphemeralFrom() != defaultEphemeralFrom {
+		t.Fatalf("start = %d, want the default %d", EphemeralFrom(), defaultEphemeralFrom)
+	}
+
+	SetEphemeralFrom(10000)
+	if EphemeralFrom() != 10000 {
+		t.Fatalf("after set = %d, want 10000", EphemeralFrom())
+	}
+	// The behaviour that matters: a client port between the node's range start
+	// and the old hardcoded threshold now collapses instead of becoming an edge.
+	if got := ClassifyPort(21462); got != PortEphemeral {
+		t.Errorf("21462 = %q, want %q once the node's range is configured", got, PortEphemeral)
+	}
+	// A port below the range start still names a service.
+	if got := ClassifyPort(5432); got != PortClass("5432") {
+		t.Errorf("5432 = %q, want it kept as a named port", got)
+	}
+
+	// Non-positive restores the default rather than collapsing everything.
+	for _, bad := range []int{0, -1} {
+		SetEphemeralFrom(bad)
+		if EphemeralFrom() != defaultEphemeralFrom {
+			t.Errorf("SetEphemeralFrom(%d) = %d, want the default restored", bad, EphemeralFrom())
+		}
+	}
+}

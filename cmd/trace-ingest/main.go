@@ -47,6 +47,10 @@ var (
 	maxBodyBytes int64
 	identityURL  string
 
+	// ephemeralFrom is the node's client-port range start. See the flag help for
+	// why it is configuration rather than a runtime read.
+	ephemeralFrom int
+
 	tlsCertFile      string
 	tlsKeyFile       string
 	tlsClientCAFile  string
@@ -107,6 +111,13 @@ func rootCmd() *cobra.Command {
 		"maximum edges retained across the window")
 	cmd.Flags().Int64Var(&maxBodyBytes, "max-body-bytes", 16<<20,
 		"maximum accepted request body")
+	cmd.Flags().IntVar(&ephemeralFrom, "ephemeral-from", 0,
+		"low end of the node's net.ipv4.ip_local_port_range; client ports at or "+
+			"above it collapse into one class. 0 keeps the built-in default "+
+			"(32768, the Linux default). Set this when the node uses a different "+
+			"range -- the sensor cannot read it, because /proc/sys/net resolves "+
+			"per the reader's network namespace and it runs hostPID-not-hostNetwork. "+
+			"Check with: cat /proc/sys/net/ipv4/ip_local_port_range")
 	cmd.Flags().StringVar(&identityURL, "identity-url", "",
 		"identity service base URL; empty resolves endpoints from sensor fields only")
 
@@ -161,6 +172,18 @@ func run(cmd *cobra.Command, _ []string) error {
 		MaxEdgesPerBucket: maxEdges,
 		MaxEdgesTotal:     maxEdges,
 	})
+
+	// Applied before any listener opens, which is the contract SetEphemeralFrom
+	// requires: the value is read on the hot path without a lock.
+	if ephemeralFrom > 0 {
+		log.Info().Int("ephemeralFrom", ephemeralFrom).
+			Msg("client ports at or above this will collapse into one class")
+	} else {
+		log.Info().Int("ephemeralFrom", ingest.EphemeralFrom()).
+			Msg("using the default client-port range start; set --ephemeral-from " +
+				"if this node's net.ipv4.ip_local_port_range differs")
+	}
+	ingest.SetEphemeralFrom(ephemeralFrom)
 
 	// The identity mirror is a DEPENDENCY, not a precondition: an unreachable
 	// identity service degrades attribution to visible unknown nodes rather than
