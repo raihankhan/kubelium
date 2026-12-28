@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -310,6 +311,31 @@ func normalizeContainerID(id string) string {
 	return id
 }
 
+// transientScopeRe matches the ephemeral systemd scopes that should share a node.
+//
+// Two shapes, both observed on the reference cluster:
+//
+//	session-8518.scope                       a login session
+//	80f5dc17-73ef-fb49-5d10-0a8f6b5e09d9.go-binary.scope   a per-process scope
+//
+// A UUID prefix is what systemd gives a transient unit started by a manager
+// rather than a packaged service, so the UUID carries no identity to preserve.
+var transientScopeRe = regexp.MustCompile(
+	`^(?:session-\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.`)
+
+// isTransientScope reports whether a unit is ephemeral rather than a stable
+// service.
+//
+// Container scopes (cri-containerd-<id>.scope) never reach here: the container
+// ID is matched first and they become pods. So a .scope that arrives here is a
+// non-container scope, and these two shapes are the transient ones.
+func isTransientScope(unit string) bool {
+	if !strings.HasSuffix(unit, ".scope") {
+		return false
+	}
+	return transientScopeRe.MatchString(unit)
+}
+
 // Decode converts a sensor record into an Observation.
 //
 // It returns ok=false for records that carry no topology: process lifecycle
@@ -440,11 +466,39 @@ func resolveSource(r wireRecord) NodeRef {
 	// The unit is the only POSITIVE evidence that a record came from a host
 	// process. It is parsed from the cgroup path, so its absence means the path
 	// was not recognised as a container AND carried no unit.
-	if r.Process.SystemdUnit != "" {
+	if unit := r.Process.SystemdUnit; unit != "" {
+		// A TRANSIENT scope is grouped into one node rather than becoming a node
+		// of its own.
+		//
+		// Measured on the reference cluster: 14 HOST nodes, of which 8 were
+		// ephemeral -- five `session-N.scope` (one per SSH login) and three
+		// UUID-prefixed transient scopes from a node agent. They carried 82
+		// connections across 18 edges, but as 8 separate rows they set the
+		// column height, which drove fitView to scale 0.383 and made every badge
+		// on the canvas unreadable.
+		//
+		// They are also not stable identities: a session scope appears when
+		// someone logs in and vanishes when they leave, so one node per session
+		// makes the graph reshuffle and refit on ordinary activity.
+		//
+		// The detail is not lost -- the raw unit still rides on the process list,
+		// so the drawer shows exactly which unit ran what. Only the NODE is
+		// grouped.
+		//
+		// A `.service` is a stable unit and keeps its own node: k3s.service,
+		// consul.service and ssh.service are the attribution this exists for.
+		if isTransientScope(unit) {
+			return NodeRef{
+				Key:  nodeKey(NodeHost, r.NodeName+"/transient"),
+				Kind: NodeHost,
+				Name: "transient scopes",
+				Node: r.NodeName,
+			}
+		}
 		return NodeRef{
-			Key:  nodeKey(NodeHost, r.NodeName+"/"+r.Process.SystemdUnit),
+			Key:  nodeKey(NodeHost, r.NodeName+"/"+unit),
 			Kind: NodeHost,
-			Name: r.Process.SystemdUnit,
+			Name: unit,
 			Node: r.NodeName,
 		}
 	}
