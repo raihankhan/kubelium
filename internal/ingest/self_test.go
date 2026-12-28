@@ -335,3 +335,90 @@ func TestLANPeerStillUpgradesToService(t *testing.T) {
 // TestEphemeralRangeCollapsesClientPorts is the regression for the 1,153-edge
 // fragmentation: with the node's real range (10000), client ports between 10000
 // and 32767 collapse to one class instead of one edge each.
+
+// TestTransientScopesShareOneNode is the regression for the unreadable canvas.
+//
+// Eight ephemeral scopes on the reference cluster became eight HOST rows, which
+// set the column height and drove fitView to scale 0.383 -- every badge on the
+// canvas unreadable. Grouping them is what makes the graph legible, and it also
+// stops the layout reshuffling when someone logs in.
+func TestTransientScopesShareOneNode(t *testing.T) {
+	transient := []string{
+		"session-428.scope",
+		"session-8518.scope",
+		"80f5dc17-73ef-fb49-5d10-0a8f6b5e09d9.go-binary.scope",
+		"d0bad715-57a4-dcbd-4102-be7296afb0d9.node-exporter.scope",
+	}
+
+	keys := map[string]struct{}{}
+	for _, unit := range transient {
+		_, src, _, ok, err := Decode(flowRecord(func(r map[string]any) {
+			r["nodeName"] = "bm-54-39"
+			r["process"] = map[string]any{"pid": 1, "comm": "sh", "systemdUnit": unit}
+			delete(r, "container")
+		}), nil)
+		if err != nil || !ok {
+			t.Fatalf("%s: decode ok=%v err=%v", unit, ok, err)
+		}
+		if src.Kind != NodeHost {
+			t.Errorf("%s: kind = %q, want %q", unit, src.Kind, NodeHost)
+		}
+		keys[src.Key] = struct{}{}
+	}
+
+	if len(keys) != 1 {
+		t.Errorf("got %d nodes for %d transient scopes, want 1: %v",
+			len(keys), len(transient), keys)
+	}
+}
+
+// TestStableServicesKeepTheirOwnNode guards against over-grouping: k3s.service
+// and consul.service are the attribution this classification exists for.
+func TestStableServicesKeepTheirOwnNode(t *testing.T) {
+	for _, unit := range []string{"k3s.service", "consul.service", "ssh.service", "containerd.service"} {
+		_, src, _, ok, err := Decode(flowRecord(func(r map[string]any) {
+			r["nodeName"] = "bm-54-39"
+			r["process"] = map[string]any{"pid": 1, "comm": "x", "systemdUnit": unit}
+			delete(r, "container")
+		}), nil)
+		if err != nil || !ok {
+			t.Fatalf("%s: decode ok=%v err=%v", unit, ok, err)
+		}
+		if src.Name != unit {
+			t.Errorf("%s: name = %q, want the unit itself", unit, src.Name)
+		}
+		if want := nodeKey(NodeHost, "bm-54-39/"+unit); src.Key != want {
+			t.Errorf("%s: key = %q, want %q", unit, src.Key, want)
+		}
+	}
+}
+
+func TestIsTransientScope(t *testing.T) {
+	transient := []string{
+		"session-1.scope",
+		"session-8518.scope",
+		"80f5dc17-73ef-fb49-5d10-0a8f6b5e09d9.go-binary.scope",
+		"d0bad715-57a4-dcbd-4102-be7296afb0d9.node-exporter.scope",
+	}
+	stable := []string{
+		"k3s.service",
+		"consul.service",
+		"ssh.service",
+		"containerd.service",
+		// A non-scope suffix is never transient.
+		"session-5.service",
+		// Not a UUID and not a session: a named scope stays its own node.
+		"myapp.scope",
+	}
+
+	for _, u := range transient {
+		if !isTransientScope(u) {
+			t.Errorf("isTransientScope(%q) = false, want true", u)
+		}
+	}
+	for _, u := range stable {
+		if isTransientScope(u) {
+			t.Errorf("isTransientScope(%q) = true, want false", u)
+		}
+	}
+}
