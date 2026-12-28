@@ -194,6 +194,59 @@ func TestSnapshotFramePrimesTheMirror(t *testing.T) {
 	assert.Equal(t, "db", dst.Name)
 }
 
+// TestSnapshotCarriesStartTimeForBackdating pins the wire field the mirror's
+// time-aware resolution depends on.
+//
+// The mirror seeds each IP binding from the pod's startTime, so a flow older
+// than the mirror still resolves. That is only safe if startTime actually
+// survives the JSON round trip between the two services -- and the field is
+// otherwise untested, so a rename or a dropped tag would silently restore the
+// bug while every unit test kept passing.
+//
+// Measured live before the fix: 0 destination POD nodes and 22 LAN peers, 8 of
+// them current pods, because every binding began when the mirror first saw it.
+func TestSnapshotCarriesStartTimeForBackdating(t *testing.T) {
+	started := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"kind": "snapshot", "sequence": 1, "synced": true,
+			"pods": []kubernetes.PodInfo{{
+				UID: "pod-uid-1", Name: "web-0", Namespace: "prod",
+				PodIP: "10.244.1.5", StartTime: started,
+			}},
+			"services":  []kubernetes.ServiceInfo{},
+			"endpoints": []kubernetes.EndpointInfo{},
+		})
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	res := NewResolver(ResolverOptions{IdentityURL: srv.URL, Logger: zerolog.Nop()})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go res.Run(ctx)
+
+	require.Eventually(t, res.Synced, 5*time.Second, 20*time.Millisecond)
+
+	// ResolveDest is the path a real record takes, so it is what must work --
+	// asserting on the cache alone would miss a mirror that primes correctly but
+	// is never consulted for an old observation.
+	got := res.ResolveDest(
+		NodeRef{Key: "lan_peer:10.244.1.5", Kind: NodeLANPeer},
+		"10.244.1.5",
+		started.Add(time.Hour),
+	)
+
+	assert.Equal(t, NodePod, got.Kind,
+		"a destination that predates the mirror must resolve to a pod, not stay a LAN peer")
+	assert.Equal(t, "web-0", got.Name)
+	assert.Equal(t, "prod", got.Namespace)
+}
+
 // TestMirrorGoesStaleWhenStreamEnds verifies the resolver does not keep
 // claiming identity is current after losing the stream.
 //
