@@ -43,6 +43,36 @@ type Metrics struct {
 	KernelCapability *prometheus.GaugeVec
 	Degraded         prometheus.Gauge
 
+	// CorrelationMisses counts state events whose socket correlation entry was
+	// absent. That lookup is the ONLY source of process identity for a flow, so a
+	// miss is an unattributable source — the `unknown:unattributed` node.
+	//
+	// It was reachable only through the status unix socket, so an operator
+	// scraping /metrics could not see that identity was being lost. Measured on
+	// the reference node: 144,832 misses, climbing ~100 per 12s, while every
+	// other loss counter read zero.
+	//
+	// The kernel increments KUBELIUM_COUNTER_MAP_LOOKUP_MISS at the same call
+	// site with the same value (bpf/state.h:90-91), so it is deliberately NOT
+	// exported separately: two series for one event would imply a distinction
+	// the kernel does not draw.
+	CorrelationMisses prometheus.Counter
+
+	// SocketCacheCapacity is the LRU's max_entries.
+	//
+	// SocketCache alone reports 64,757, which reads as plenty of headroom until
+	// you know the ceiling is 65,536 — 98.9% full, at which point the kernel
+	// evicts silently and each miss becomes an unattributed source. A gauge
+	// without its capacity cannot express saturation.
+	//
+	// There is deliberately no capacity for ProcessCache. That gauge reports the
+	// USERSPACE tracker, while the kernel's process_state map is a different
+	// quantity — and process_state is write-only (bpf/process.h writes it; no
+	// lookup reads it, in the kernel or in userspace). Pairing the two would
+	// have implied that saturating process_state loses attribution, which it
+	// does not.
+	SocketCacheCapacity prometheus.Gauge
+
 	mu sync.Mutex
 }
 
@@ -102,7 +132,14 @@ func NewMetrics() *Metrics {
 
 		SocketCache: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "kubelium_socket_cache_entries",
-			Help: "Entries in the kernel socket correlation map.",
+			Help: "Entries in the kernel socket correlation map. Compare against " +
+				"kubelium_socket_cache_capacity: at the ceiling the LRU evicts " +
+				"silently and correlation misses follow.",
+		}),
+
+		SocketCacheCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "kubelium_socket_cache_capacity",
+			Help: "max_entries of the kernel socket correlation map.",
 		}),
 
 		ProcessCache: prometheus.NewGauge(prometheus.GaugeOpts{
@@ -146,6 +183,15 @@ func NewMetrics() *Metrics {
 			Name: "kubelium_degraded_reasons",
 			Help: "Number of degraded capability reasons.",
 		}),
+
+		CorrelationMisses: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "kubelium_correlation_misses_total",
+			Help: "State events whose socket correlation entry was absent, so no " +
+				"process identity could be attached. This lookup is the only source " +
+				"of identity for a flow's SOURCE, so each miss is a flow that can " +
+				"never be attributed. A sustained rate means the active_sockets LRU " +
+				"is evicting, or sockets predate the sensor.",
+		}),
 	}
 
 	reg.MustRegister(
@@ -158,12 +204,14 @@ func NewMetrics() *Metrics {
 		m.ContainerResolve,
 		m.K8sResolves,
 		m.SocketCache,
+		m.SocketCacheCapacity,
 		m.ProcessCache,
 		m.FlowTable,
 		m.FlowEvictions,
 		m.ExportFailures,
 		m.KernelCapability,
 		m.Degraded,
+		m.CorrelationMisses,
 	)
 
 	// Initialise every bounded label combination to zero.

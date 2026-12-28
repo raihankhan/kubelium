@@ -343,3 +343,95 @@ func TestDropReasonsCoverEveryCallSite(t *testing.T) {
 			reason)
 	}
 }
+
+// TestCorrelationMissesIsScrapeable is the regression guard for the reason
+// `unknown:unattributed` could not be explained from /metrics.
+//
+// The kernel already counted correlation misses — bpf/state.h increments
+// KUBELIUM_COUNTER_CORRELATION_MISS whenever the active_sockets lookup that
+// provides a flow's only process identity comes back empty. But the counter was
+// exposed ONLY through the status unix socket, which needs a privileged path
+// into the pod and cannot be scraped or alerted on.
+//
+// Measured on the reference node while every scrapeable counter read zero:
+// 144,832 correlation misses and climbing ~100 per 12s. An operator looking at
+// /metrics had no series to explain why flows were unattributed.
+func TestCorrelationMissesIsScrapeable(t *testing.T) {
+	m := NewMetrics()
+
+	// It must exist at zero before anything is driven: a loss counter that only
+	// appears after the first loss cannot distinguish "no loss" from "loss is
+	// not reported", which is the exact failure TestEveryBoundedLabelIsInitialised
+	// exists to prevent for the labelled vectors.
+	families, err := m.Registry().Gather()
+	require.NoError(t, err)
+
+	var present bool
+	for _, mf := range families {
+		if mf.GetName() == "kubelium_correlation_misses_total" {
+			present = true
+			require.Len(t, mf.GetMetric(), 1)
+			assert.Equal(t, float64(0), mf.GetMetric()[0].GetCounter().GetValue(),
+				"must be scrapeable at zero before any miss occurs")
+		}
+	}
+	require.True(t, present,
+		"kubelium_correlation_misses_total must be in the scrape: this counter is "+
+			"the only explanation for an unattributed flow source, and it was "+
+			"previously reachable only via the status socket")
+
+	m.CorrelationMisses.Add(3)
+
+	families, err = m.Registry().Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() == "kubelium_correlation_misses_total" {
+			assert.Equal(t, float64(3), mf.GetMetric()[0].GetCounter().GetValue())
+			return
+		}
+	}
+	t.Fatal("kubelium_correlation_misses_total disappeared after being driven")
+}
+
+// TestSocketCacheCapacityIsExported guards the pairing that makes saturation
+// visible.
+//
+// kubelium_socket_cache_entries reported 64,757 on the reference node, which
+// reads as ample headroom until you learn max_entries is 65,536 — 98.9% full.
+// At the ceiling the LRU evicts silently, there is no delete path in the BPF
+// programs to bound the map, and every evicted entry becomes a correlation miss.
+// An occupancy gauge without its capacity cannot express that, so the two must
+// ship together.
+func TestSocketCacheCapacityIsExported(t *testing.T) {
+	m := NewMetrics()
+
+	m.SocketCache.Set(64757)
+	m.SocketCacheCapacity.Set(65536)
+
+	families, err := m.Registry().Gather()
+	require.NoError(t, err)
+
+	got := map[string]float64{}
+	for _, mf := range families {
+		for _, metric := range mf.GetMetric() {
+			if metric.Gauge != nil {
+				got[mf.GetName()] = metric.Gauge.GetValue()
+			}
+		}
+	}
+
+	assert.Equal(t, float64(64757), got["kubelium_socket_cache_entries"])
+	assert.Equal(t, float64(65536), got["kubelium_socket_cache_capacity"],
+		"occupancy without capacity cannot express saturation")
+
+	// No capacity gauge may be paired with ProcessCache: that gauge reports the
+	// USERSPACE tracker, while the kernel's process_state map is a different
+	// quantity and is write-only (bpf/process.h writes it; no lookup reads it,
+	// in the kernel or in userspace). A capacity for it would imply that
+	// saturating process_state loses attribution, which it does not.
+	_, hasProcessCapacity := got["kubelium_process_cache_capacity"]
+	assert.False(t, hasProcessCapacity,
+		"no capacity gauge for ProcessCache: it is the userspace tracker, and "+
+			"pairing it with the kernel process_state map would imply an "+
+			"attribution loss that does not exist")
+}
