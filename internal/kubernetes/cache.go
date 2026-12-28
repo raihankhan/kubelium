@@ -160,7 +160,10 @@ func (c *Cache) UpsertPod(p PodInfo) {
 	}
 
 	if p.PodIP != "" {
-		c.recordIPLocked(p.PodIP, p.UID, now, false)
+		// The binding is backdated to the pod's StartTime, not to now. A flow
+		// observed before this cache learned of the pod must still resolve, and
+		// a pod that has been running since yesterday has flows from yesterday.
+		c.recordIPLocked(p.PodIP, p.UID, p.StartTime, now, false)
 	}
 	if p.HostIP != "" {
 		// HostIP is the NODE address, not a Pod address. It is deliberately NOT
@@ -190,7 +193,7 @@ func (c *Cache) DeletePod(uid string) {
 	p.ObservedAt = c.now()
 
 	if p.PodIP != "" {
-		c.recordIPLocked(p.PodIP, uid, c.now(), true)
+		c.recordIPLocked(p.PodIP, uid, p.StartTime, c.now(), true)
 	}
 
 	// The Pod record is retained so a late event can still resolve; it is
@@ -198,7 +201,15 @@ func (c *Cache) DeletePod(uid string) {
 }
 
 // recordIPLocked updates the IP history.
-func (c *Cache) recordIPLocked(ip, uid string, now time.Time, deleted bool) {
+//
+// since is the earliest instant this pod can have held the IP -- a LOWER BOUND
+// from the caller (the pod's StartTime), not the moment this cache observed the
+// pod. The distinction is load-bearing: ResolveByIP discards any candidate whose
+// firstSeen is after the observation, so seeding firstSeen from observation
+// time makes every flow that predates the cache unresolvable for the entire life
+// of the pod. A mirror that starts after a pod has been running for a day would
+// attribute nothing to it, forever. See TestFlowPredatingTheCacheResolves.
+func (c *Cache) recordIPLocked(ip, uid string, since, now time.Time, deleted bool) {
 	cands := c.byIP[ip]
 
 	for i := range cands {
@@ -212,9 +223,25 @@ func (c *Cache) recordIPLocked(ip, uid string, now time.Time, deleted bool) {
 		}
 	}
 
+	// Backdating is only safe when nothing else has ever claimed this IP.
+	//
+	// If a previous holder is recorded, the address was RECYCLED, and this pod's
+	// StartTime says nothing about when it acquired the address -- a pod created
+	// at T0 that receives an IP released at T1 > T0 did not hold that IP between
+	// T0 and T1. Clamping to the predecessor's lastSeen is not enough either: an
+	// observation just after the delete but before this pod was seen still
+	// belongs to the old pod, which is the property TestIPReuseDoesNotMisattribute
+	// pins. So a recycled IP keeps the conservative behaviour and starts at now.
+	//
+	// When this is the only candidate there is no overlap to create: the pod's
+	// StartTime is a true lower bound on a binding nobody else claims.
+	if len(cands) > 0 || since.IsZero() || since.After(now) {
+		since = now
+	}
+
 	cands = append(cands, ipCandidate{
 		podUID:    uid,
-		firstSeen: now,
+		firstSeen: since,
 		lastSeen:  now,
 		deleted:   deleted,
 	})

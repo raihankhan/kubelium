@@ -387,6 +387,83 @@ func TestConcurrentAccess(t *testing.T) {
 	<-done
 }
 
+// TestFlowPredatingTheCacheResolves is the regression guard for the mirror
+// never attributing anything to a long-running pod.
+//
+// A cache learns of a pod when IT starts, but a pod that has been running for a
+// day has flows from a day ago, and ResolveByIP rejects any candidate whose
+// firstSeen is after the observation. Seeding the binding from observation time
+// therefore made every destination unresolvable for the pod's entire life --
+// measured live: 0 destination POD nodes and 22 LAN peers, 8 of them current
+// pods, while the identity service resolved the same IPs at the same timestamps.
+func TestFlowPredatingTheCacheResolves(t *testing.T) {
+	// The pod started a day ago; this cache only starts now.
+	started := time.Unix(1000, 0)
+	now := started.Add(24 * time.Hour)
+	c := NewCache(CacheOptions{Now: func() time.Time { return now }})
+
+	pod := testPod("uid-1", "web", "prod", "10.0.0.1")
+	pod.StartTime = started
+	c.UpsertPod(pod)
+
+	// A flow created long before the cache existed, observed now.
+	got, err := c.ResolveByIP("10.0.0.1", started.Add(time.Hour))
+	require.NoError(t, err,
+		"a flow that predates the cache must resolve to the pod that held the IP")
+	assert.Equal(t, "uid-1", got.UID)
+
+	// The pod's own creation instant is in range too: a pod cannot hold its IP
+	// before it exists, but it can hold it from the moment it does.
+	got, err = c.ResolveByIP("10.0.0.1", started)
+	require.NoError(t, err)
+	assert.Equal(t, "uid-1", got.UID)
+
+	// Before the pod existed, nothing can own the address.
+	_, err = c.ResolveByIP("10.0.0.1", started.Add(-time.Second))
+	assert.ErrorIs(t, err, ErrNotFound,
+		"an observation from before the pod was created must not resolve")
+}
+
+// TestRecycledIPIsNotBackdated keeps the backdating in TestFlowPredatingTheCache
+// from breaking IP-reuse safety.
+//
+// A pod's StartTime is a lower bound on when the POD existed, not on when it
+// acquired the address. A pod created at T0 that is handed an IP released at
+// T1 > T0 did not hold that address between T0 and T1, so an observation from
+// that gap belongs to the previous holder -- which is exactly what the existing
+// reuse test pins, and what backdating unconditionally would violate.
+func TestRecycledIPIsNotBackdated(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := NewCache(CacheOptions{Now: func() time.Time { return now }})
+
+	// The new pod is OLDER than the address it was just given: it was created at
+	// T0, and only now receives an IP the previous holder released.
+	const ip = "10.0.0.5"
+	old := testPod("uid-old", "old", "prod", ip)
+	old.StartTime = now.Add(-2 * time.Hour)
+	c.UpsertPod(old)
+	c.DeletePod("uid-old")
+
+	now = now.Add(time.Minute)
+	c.UpsertPod(testPod("uid-new", "new", "prod", ip))
+
+	got, err := c.ResolveByIP(ip, now)
+	require.NoError(t, err)
+	assert.Equal(t, "uid-new", got.UID,
+		"a current observation must attribute to the new holder")
+
+	// An observation from before this pod was seen must still belong to the
+	// PREVIOUS holder. This is the property unconditional backdating breaks: if
+	// the new pod's binding were seeded from its own StartTime -- which is older
+	// than the delete -- it would claim this observation too, and the two
+	// candidates would overlap.
+	got, err = c.ResolveByIP(ip, now.Add(-30*time.Second))
+	require.NoError(t, err,
+		"an observation in the previous holder's window must still resolve")
+	assert.Equal(t, "uid-old", got.UID,
+		"a recycled IP must not be backdated into the previous holder's window")
+}
+
 // TestErrorsAreDistinct ensures callers can distinguish not-found from
 // ambiguous, which is what lets the sensor report partial rather than wrong.
 func TestErrorsAreDistinct(t *testing.T) {
