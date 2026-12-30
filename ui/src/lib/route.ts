@@ -455,8 +455,18 @@ function sameColumnArc(
   limit: number,
   obstacles: Obstacle[],
   ignore: Set<string>,
+  isSelf: boolean,
 ): Route {
-  if (sy === ty) {
+  // `isSelf` rather than `sy === ty`.
+  //
+  // The height test used to be sufficient because every edge attached at its
+  // node's vertical centre, so a zero span meant one node. With ports, two
+  // DIFFERENT nodes can be handed the same attachment height by coincidence —
+  // both are 52px tall and a port offset can put them level — and a span test
+  // would then draw a self-loop between two distinct nodes, which is a false
+  // statement about the topology. The identity is the node, so the caller
+  // decides.
+  if (isSelf) {
     // A SELF-edge: both endpoints are the same node, so there is no span to
     // sweep and a curve would be a spike out and back along one row. That is
     // what it used to draw — `M 958 107.5 L 996 107.5 L 958 107.5`, which
@@ -735,6 +745,168 @@ function throughWaypoints(pts: Waypoint[]): Route {
 }
 
 /**
+ * PORT_INSET keeps a port off the node's corner.
+ *
+ * A port at the very top or bottom of a card reads as the edge leaving from the
+ * border rather than from the card, and two such ports on adjacent rows can
+ * visually merge into the row gap. Insetting leaves the corner as a corner.
+ */
+const PORT_INSET = 8;
+
+/**
+ * allocatePorts assigns each edge a distinct attachment height on its endpoints.
+ *
+ * WHY THIS EXISTS
+ *
+ * Every edge used to leave its source at the source's right-edge CENTRE and
+ * arrive at its target's left-edge CENTRE. With 35 edges leaving one namespace
+ * and 19 arriving at one host, every edge in a direction converged on a single
+ * point: the fan read as one thick bundle, and because the divergence order at
+ * that point was arbitrary, the edges crossed each other immediately on leaving.
+ *
+ * ORDER IS THE POINT, NOT SPACING
+ *
+ * Each node's ports are ordered by the OTHER endpoint's height: an edge going up
+ * takes the top port, an edge going down takes the bottom. That is what removes
+ * crossings — two edges leaving one node for targets at different heights no
+ * longer have to cross to swap order, because the port order already matches the
+ * target order. Spacing alone, with an arbitrary order, would still cross; and
+ * order alone, with no spacing, would still bundle. Both are needed.
+ *
+ * THE SAME-COLUMN SHARING
+ *
+ * A same-column edge lands on its destination's RIGHT edge, which is the side
+ * that node's own outgoing edges leave from. So a node's right edge hosts both
+ * its outgoing ports and its incoming same-column ports. They are allocated as
+ * ONE group — otherwise two edges would be handed the same height and overlap.
+ *
+ * A self-edge keeps the node's centre on both ends: `sameColumnArc` draws a
+ * self-edge as a loop, and a loop that starts and ends at different heights on
+ * one card reads as a connection to something else.
+ */
+function allocatePorts(
+  edges: { id: string; src: string; dst: string }[],
+  positions: Map<string, { x: number; y: number }>,
+  widthOf: Map<string, number>,
+  heightOf: Map<string, number>,
+): Map<string, { sy: number; ty: number }> {
+  // Group each node's attachments by the SIDE they are on.
+  //
+  // `left` holds incoming ports from a different column. `right` holds outgoing
+  // ports plus incoming ports from the same column, because those two share a
+  // side and must not be given the same height.
+  interface Attach {
+    edgeId: string;
+    /** The other endpoint's height, which sets this port's order. */
+    order: number;
+    /** Which end of the edge this attachment is: the one that orders it. */
+    end: "src" | "dst";
+  }
+  const sides = new Map<string, { left: Attach[]; right: Attach[] }>();
+  const sideOf = (key: string) => {
+    let s = sides.get(key);
+    if (!s) {
+      s = { left: [], right: [] };
+      sides.set(key, s);
+    }
+    return s;
+  };
+
+  for (const e of edges) {
+    const sp = positions.get(e.src);
+    const tp = positions.get(e.dst);
+    if (!sp || !tp) {
+      continue;
+    }
+    const sh = heightOf.get(e.src) ?? NODE_H;
+    const th = heightOf.get(e.dst) ?? NODE_H;
+    const srcCentre = sp.y + sh / 2;
+    const dstCentre = tp.y + th / 2;
+
+    // A self-edge attaches at the centre on both ends, and must not compete for
+    // a port: its own loop is drawn from that point.
+    if (e.src === e.dst) {
+      continue;
+    }
+
+    const sw = widthOf.get(e.src) ?? NODE_MAX_W;
+    const sameColumn = Math.abs(tp.x - sp.x) < Math.max(sw, 1);
+
+    sideOf(e.src).right.push({ edgeId: e.id, order: dstCentre, end: "src" });
+    if (sameColumn) {
+      sideOf(e.dst).right.push({ edgeId: e.id, order: srcCentre, end: "dst" });
+    } else {
+      sideOf(e.dst).left.push({ edgeId: e.id, order: srcCentre, end: "dst" });
+    }
+  }
+
+  const out = new Map<string, { sy: number; ty: number }>();
+  const place = (key: string, list: Attach[]) => {
+    if (list.length === 0) {
+      return;
+    }
+    const p = positions.get(key);
+    if (!p) {
+      return;
+    }
+    const h = heightOf.get(key) ?? NODE_H;
+    const top = p.y + PORT_INSET;
+    const bottom = p.y + h - PORT_INSET;
+    const usable = Math.max(bottom - top, 0);
+
+    // Ordered by the far endpoint, so the fan preserves the vertical order the
+    // reader already sees. Ties broken by edge id so two renders of the same
+    // topology agree — a live graph must not reshuffle on a tick.
+    list.sort((a, b) =>
+      a.order !== b.order ? a.order - b.order : a.edgeId < b.edgeId ? -1 : 1,
+    );
+
+    // One attachment keeps the centre, so a quiet node looks as it did before
+    // ports existed. Several spread across the card at whatever pitch the card
+    // affords, so a node with more edges than fit legibly simply gets a tighter
+    // fan rather than ports outside the card.
+    const n = list.length;
+    const pitch = n > 1 ? usable / (n - 1) : 0;
+
+    list.forEach((a, i) => {
+      const y = n === 1 ? p.y + h / 2 : top + pitch * i;
+      const cur = out.get(a.edgeId) ?? { sy: 0, ty: 0 };
+      if (a.end === "src") {
+        cur.sy = y;
+      } else {
+        cur.ty = y;
+      }
+      out.set(a.edgeId, cur);
+    });
+  };
+
+  for (const [key, s] of sides) {
+    place(key, s.left);
+    place(key, s.right);
+  }
+
+  // Every edge that was not allocated — a self-edge, or one whose endpoint had
+  // no position — falls back to the centre, which is what it had before ports
+  // existed.
+  for (const e of edges) {
+    if (out.has(e.id)) {
+      continue;
+    }
+    const sp = positions.get(e.src);
+    const tp = positions.get(e.dst);
+    if (!sp || !tp) {
+      continue;
+    }
+    out.set(e.id, {
+      sy: sp.y + (heightOf.get(e.src) ?? NODE_H) / 2,
+      ty: tp.y + (heightOf.get(e.dst) ?? NODE_H) / 2,
+    });
+  }
+
+  return out;
+}
+
+/**
  * routeAll routes every edge with GLOBAL lane allocation.
  *
  * Routing edges one at a time produced a thick grey bundle: each edge
@@ -768,8 +940,7 @@ export function routeAll(
   bands.forEach((b, i) => bandId.set(b, i));
 
   // Endpoint geometry. Handles sit at the right edge of the source and the left
-  // edge of the target, vertically centred, matching the Handle positions in
-  // TopologyNode.
+  // edge of the target, matching the Handle positions in TopologyNode.
   //
   // The source width comes from the obstacle box, not a constant: a node is
   // 168-280px wide depending on its label, and a fixed width would start the
@@ -781,6 +952,12 @@ export function routeAll(
     heightOf.set(o.key, o.h);
   }
 
+  // Attachment heights. Every edge used to attach at its node's vertical centre,
+  // so all edges on one side converged on a single point and the fan crossed
+  // itself on the way out. `allocatePorts` spreads them, ordered by the far
+  // endpoint, which is what removes the crossings.
+  const ports = allocatePorts(edges, positions, widthOf, heightOf);
+
   const geom = new Map<string, { sx: number; sy: number; tx: number; ty: number }>();
   for (const e of edges) {
     const sp = positions.get(e.src);
@@ -791,11 +968,12 @@ export function routeAll(
     const sw = widthOf.get(e.src) ?? NODE_MAX_W;
     const sh = heightOf.get(e.src) ?? NODE_H;
     const th = heightOf.get(e.dst) ?? NODE_H;
+    const port = ports.get(e.id);
     geom.set(e.id, {
       sx: sp.x + sw,
-      sy: sp.y + sh / 2,
+      sy: port?.sy ?? sp.y + sh / 2,
       tx: tp.x,
-      ty: tp.y + th / 2,
+      ty: port?.ty ?? tp.y + th / 2,
     });
   }
 
@@ -990,7 +1168,7 @@ export function routeAll(
 
       out.set(
         e.id,
-        sameColumnArc(g.sx, g.sy, dstRightX, g.ty, outward, limit, obstacles, new Set([e.src, e.dst])),
+        sameColumnArc(g.sx, g.sy, dstRightX, g.ty, outward, limit, obstacles, new Set([e.src, e.dst]), e.src === e.dst),
       );
       continue;
     }
